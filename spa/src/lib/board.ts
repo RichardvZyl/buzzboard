@@ -19,6 +19,22 @@ import type { Column } from "./kinds.ts";
 import { rankBetween } from "./rank.ts";
 import type { Signer, SignedEvent } from "./nostr.ts";
 import { Relay } from "./relay.ts";
+import {
+  columnToNotifyEvent,
+  formatNotifyMessage,
+  matchingRecipients,
+  notifyTags,
+  parseNotifySubscriptions,
+  type NotifyChange,
+  type NotifySubscription,
+} from "./notify.ts";
+import {
+  KIND_LABEL,
+  isArchiveLane,
+  laneAddressBySlug,
+  mergeLabels,
+  resolvePlacementSlug,
+} from "./overlays.ts";
 
 export interface Lane {
   address: string;
@@ -33,6 +49,8 @@ export interface Lane {
   maintainers: string[];
   /** raw announcement tags, so re-publishing keeps tags this client doesn't model */
   tags: string[][];
+  /** archive / hidden-by-default board (slug archive, or buzz-archive / hidden tags) */
+  hidden?: boolean;
 }
 
 /** "https://github.com/owner/repo[...]" -> "owner/repo" */
@@ -53,6 +71,8 @@ export interface Card {
   assignee: string | null;
   threadLink: string | null;
   githubIssueUrl: string | null;
+  /** Per-card Notify agents subscriptions (from status `notify` tags). */
+  notifications: NotifySubscription[];
 }
 
 export interface Agent {
@@ -206,6 +226,7 @@ function deriveCard(
     assignee,
     threadLink: dispatchTag ? `buzz://message?channel=${dispatchTag[2]}&id=${dispatchTag[1]}` : null,
     githubIssueUrl,
+    notifications: parseNotifySubscriptions(referencing, issue.id),
   };
 }
 
@@ -250,7 +271,7 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
       if (!d) return [];
       const address = `30617:${ev.pubkey.toLowerCase()}:${d}`;
       if (tombstoned.has(address)) return [];
-      return [{
+      const lane: Lane = {
         address,
         owner: ev.pubkey.toLowerCase(),
         repoId: d,
@@ -261,7 +282,9 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
         syncAgent: tagValue(ev, "sync-agent") ?? null,
         maintainers: laneMaintainers(ev),
         tags: ev.tags.map((t) => [...t]),
-      }];
+      };
+      lane.hidden = isArchiveLane(lane);
+      return [lane];
     })
     .sort((a, b) => a.name.localeCompare(b.name));
 
@@ -280,16 +303,37 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
       ? await relay.query([{ kinds: K.STATUS_KINDS, "#e": ids, limit: 500 }])
       : [];
     const statuses = [...new Map([...byA, ...byE].map((ev) => [ev.id, ev])).values()];
+    const overlays = ids.length
+      ? await relay.query([
+        { kinds: [KIND_LABEL], "#e": ids, limit: 2000 },
+        { kinds: [KIND_LABEL], "#a": addresses, limit: 2000 },
+      ])
+      : [];
+    const overlayUniq = [...new Map(overlays.map((ev) => [ev.id, ev])).values()];
 
     const laneByAddress = new Map(lanes.map((l) => [l.address, l]));
     for (const issue of issues) {
-      const address = tagValue(issue, "a");
-      if (address && cards.has(address)) {
-        const owning = laneByAddress.get(address);
-        cards.get(address)!.push(
-          deriveCard(issue, statuses, nameWanted, owning?.syncAgent ?? null, owning?.maintainers ?? []),
-        );
-      }
+      const nativeAddress = tagValue(issue, "a");
+      if (!nativeAddress || !cards.has(nativeAddress)) continue;
+      const owning = laneByAddress.get(nativeAddress);
+      const card = deriveCard(
+        issue, statuses, nameWanted, owning?.syncAgent ?? null, owning?.maintainers ?? [],
+      );
+      const labelActors = new Set<string>([
+        issue.pubkey.toLowerCase(),
+        ...(owning ? [owning.owner, ...owning.maintainers] : []),
+        ...(card.assignee ? [card.assignee.toLowerCase()] : []),
+      ]);
+      card.labels = mergeLabels(card.labels, overlayUniq, issue.id, labelActors);
+      const placedSlug = resolvePlacementSlug(overlayUniq, issue.id, lanes, nativeAddress);
+      const nativeRepo = owning?.repoId.toLowerCase();
+      const target = placedSlug
+        ? (nativeRepo && placedSlug === nativeRepo
+          ? nativeAddress
+          : (laneAddressBySlug(lanes, placedSlug, nativeAddress) ?? nativeAddress))
+        : nativeAddress;
+      if (cards.has(target)) cards.get(target)!.push(card);
+      else cards.get(nativeAddress)!.push(card);
     }
     for (const list of cards.values()) list.sort(cardOrder);
   }
@@ -429,7 +473,57 @@ export async function moveCard(
   const rank = rankBetween(neighbors.before?.rank ?? "", neighbors.after?.rank ?? "");
   const extra: string[][] = labels.map((l) => ["t", l]);
   extra.push(["rank", rank]);
+  // Keep notify tags on the moving status so a later non-notify status
+  // does not strand readers that only look at the tip event.
+  extra.push(...notifyTags(card.notifications));
+  const status = signer.signEvent(kind, statusTags(card, lane, extra), "");
+  await relay.submit(status);
+  if (column !== card.column) {
+    await emitCardNotifications(relay, signer, lane, card, {
+      type: columnToNotifyEvent(column),
+      cardId: card.id,
+      subject: card.subject,
+      detail: `- column: ${card.column} → ${column}`,
+      triggeringEventId: status.id,
+    });
+  }
+}
+
+/** Persist Notify agents subscriptions on the card (status tags). */
+export async function saveCardNotifications(
+  relay: Relay, signer: Signer, lane: Lane, card: Card,
+  subscriptions: NotifySubscription[],
+): Promise<void> {
+  const { kind, labels } = COLUMN_TO_STATUS[card.column];
+  const extra: string[][] = labels.map((l) => ["t", l]);
+  if (card.assignee) extra.push(["assignee", card.assignee]);
+  if (card.rank) extra.push(["rank", card.rank]);
+  extra.push(...notifyTags(subscriptions));
   await relay.submit(signer.signEvent(kind, statusTags(card, lane, extra), ""));
+}
+
+/**
+ * Buzz channel fan-out for matching subscriptions.
+ * A2A front-door / webhook delivery is handled by the host CLI
+ * (`cli/tools/buzz-notify-deliver.mjs`) so browser sessions never touch secrets.
+ */
+export async function emitCardNotifications(
+  relay: Relay, signer: Signer, lane: Lane, card: Card,
+  change: NotifyChange,
+): Promise<string[]> {
+  const recipients = matchingRecipients(card.notifications, change);
+  if (!recipients.length || !lane.channelId) return [];
+  const delivered: string[] = [];
+  for (const slug of recipients) {
+    const content = formatNotifyMessage(change, slug);
+    await relay.submit(signer.signEvent(
+      K.KIND_STREAM_MESSAGE,
+      [["h", lane.channelId], ["t", "buzz-notify"], ["notify-agent", slug], ["e", card.id]],
+      content,
+    ));
+    delivered.push(slug);
+  }
+  return delivered;
 }
 
 export async function assignCard(
@@ -457,8 +551,19 @@ export async function assignCard(
     extra.push(["dispatch", msg.id, lane.channelId]);
   }
   const { kind, labels } = COLUMN_TO_STATUS[card.column];
+  extra.push(...notifyTags(card.notifications));
   const tags = statusTags(card, lane, labels.map((l): string[] => ["t", l]).concat(extra));
-  await relay.submit(signer.signEvent(kind, tags, ""));
+  const status = signer.signEvent(kind, tags, "");
+  await relay.submit(status);
+  if (assignee !== (card.assignee ?? "")) {
+    await emitCardNotifications(relay, signer, lane, card, {
+      type: "assignee",
+      cardId: card.id,
+      subject: card.subject,
+      detail: `- assignee: ${assignee || "(none)"} (${agentName || "—"})`,
+      triggeringEventId: status.id,
+    });
+  }
 }
 
 function syncInstruction(
