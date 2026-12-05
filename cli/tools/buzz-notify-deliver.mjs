@@ -9,9 +9,12 @@
 import {createRequire} from 'node:module';
 import {createHash, randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {existsSync, readFileSync, writeFileSync, mkdirSync} from 'node:fs';
+import {existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync} from 'node:fs';
 import {join, dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {withFileLock} from './buzz-notify-dedupe-lock.mjs';
+import {directoryPath, disabledRefuse, loadDirectoryAgents} from './buzz-notify-routing.mjs';
+import {BOT_RE, resolveTarget} from './cred-target.mjs';
 
 const die = (msg, code = 1) => { process.stderr.write(`buzz-notify-deliver: ${msg}\n`); process.exit(code); };
 const cfgPath = process.env.BUZZ_BOARD_CONFIG || join(process.env.LOCALAPPDATA || '', 'buzz-board', 'config.json');
@@ -43,8 +46,7 @@ if (!as || !issue || !change) die('usage: --as <bot> --issue <id> --change <even
 if (!NOTIFY_EVENTS.includes(change)) die(`bad --change (want one of ${NOTIFY_EVENTS.join(',')})`);
 if (!/^[0-9a-f]{64}$/i.test(issue)) die('issue must be 64-hex');
 
-const BOT_RE = /^[a-z0-9][a-z0-9-]{1,40}$/;
-function credTarget(bot) { if (!BOT_RE.test(bot || '')) die('bad bot name'); return `A2A/BUZZ_${bot.toUpperCase().replace(/-/g, '_')}_SECRET_KEY`; }
+function credTarget(bot) { try { return resolveTarget(bot); } catch (e) { die(e.message || 'bad bot name'); } }
 function winCred(script, target) {
   if (!cfg.winCredScript || !existsSync(cfg.winCredScript)) die('config.winCredScript missing');
   try {
@@ -107,16 +109,35 @@ function loadDedupe() {
     return new Set(Array.isArray(j.keys) ? j.keys : []);
   } catch { return new Set(); }
 }
+// Detached deliveries run concurrently (enqueueNotify spawns one per board change). Each save
+// takes an exclusive lock file, re-reads the store, merges, and replaces the file by rename, so
+// no delivery's keys are lost to another's write and no reader sees a torn file (a torn file
+// loads as empty and would re-send every recent notify).
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function withDedupeLock(fn) {
+  return withFileLock(`${dedupePath}.lock`, fn);
+}
 function saveDedupe(set) {
   mkdirSync(dirname(dedupePath), {recursive: true});
-  const keys = [...set].slice(-5000);
-  writeFileSync(dedupePath, JSON.stringify({keys, updatedAt: new Date().toISOString()}, null, 2));
+  withDedupeLock(() => {
+    const merged = loadDedupe();
+    for (const k of set) merged.add(k);
+    const keys = [...merged].slice(-5000);
+    const tmp = `${dedupePath}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({keys, updatedAt: new Date().toISOString()}, null, 2));
+    for (let attempt = 0; ; attempt++) {
+      try { renameSync(tmp, dedupePath); return; } catch (e) {
+        // Windows refuses the replace while a reader has the file open; retry briefly.
+        if (attempt >= 40 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) { rmSync(tmp, {force: true}); throw e; }
+        sleepMs(25);
+      }
+    }
+  });
 }
-
 function frontDoorBearer() {
   const t = 'A2A/FRONTDOOR_BEARER_TOKEN';
   const got = winCred('$s = [WinCredNative]::Read($env:BB_TARGET); if ($null -eq $s) { exit 3 }; [Console]::Out.Write($s)', t);
-  if (got === null) die('front-door bearer missing (A2A/FRONTDOOR_BEARER_TOKEN)');
+  if (got === null) throw new Error('front-door bearer missing (A2A/FRONTDOOR_BEARER_TOKEN)');
   return got.trim();
 }
 
@@ -137,9 +158,11 @@ async function a2aSend(slug, text) {
       },
     },
   };
-  const res = await fetch(url, {method: 'POST', headers, body: JSON.stringify(body)});
+  // A peer that is down or slow must cost only its own notification, so errors are thrown to the
+  // delivery loop (which records them and carries on) and the request has a deadline.
+  const res = await fetch(url, {method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(15000)});
   const raw = await res.text();
-  if (!res.ok) die(`a2a ${slug} HTTP ${res.status}: ${raw.slice(0, 240)}`);
+  if (!res.ok) throw new Error(`a2a ${slug} HTTP ${res.status}: ${raw.slice(0, 240)}`);
   return {url, status: res.status, body: raw.slice(0, 400)};
 }
 
@@ -153,14 +176,26 @@ const subs = parseSubs(statuses, issue);
 const recipients = subs.filter((s) => s.events.includes(change)).map((s) => s.agentSlug).sort();
 const triggering = args['triggering-event'] || createHash('sha256').update(`${issue}:${change}:${args.detail || ''}:${Date.now()}`).digest('hex');
 const already = loadDedupe();
+// Routing gate (card 79200ff4): a disabled peer is refused on every path, A2A_DIRECT included.
+// It is skipped and reported, not fatal, so one disabled subscriber does not stop delivery to
+// the healthy subscribers sorted after it. Dry runs apply the same gate.
+const directoryAgents = loadDirectoryAgents(directoryPath());
+const refused = [];
 const planned = [];
 for (const slug of recipients) {
   const key = `${issue}:${slug}:${change}:${triggering}`;
   if (already.has(key)) continue;
+  const reason = disabledRefuse(slug, directoryAgents);
+  if (reason) {
+    process.stderr.write(`buzz-notify-deliver: ${reason}\n`);
+    refused.push({agent: slug, reason});
+    continue;
+  }
   planned.push({slug, key});
 }
 
 const results = [];
+const failed = [];
 for (const p of planned) {
   const text =
     `@${p.slug} Buzz card notification: **${subject}**\n` +
@@ -171,16 +206,29 @@ for (const p of planned) {
     results.push({agent: p.slug, dryRun: true, dedupeKey: p.key});
     continue;
   }
-  const a2a = await a2aSend(p.slug, text);
+  let a2a;
+  try { a2a = await a2aSend(p.slug, text); } catch (e) {
+    // Not recorded in the dedupe store, so a replay of this event retries only this recipient.
+    const error = String(e && e.message || e).slice(0, 240);
+    process.stderr.write(`buzz-notify-deliver: ${p.slug} failed: ${error}\n`);
+    failed.push({agent: p.slug, error});
+    continue;
+  }
   already.add(p.key);
+  // Record each delivery as it happens, so a crash or kill part-way through the list does not
+  // make recipients already notified get notified again when the event is replayed.
+  saveDedupe(new Set([p.key]));
   results.push({agent: p.slug, a2a: {url: a2a.url, status: a2a.status}, dedupeKey: p.key});
 }
-if (!args['dry-run'] && results.length) saveDedupe(already);
 
 process.stdout.write(JSON.stringify({
   issue,
   change,
   subscriptions: subs,
   delivered: results,
-  skippedDeduped: recipients.length - planned.length,
+  refused,
+  skippedDeduped: recipients.length - planned.length - refused.length,
+  failed,
 }, null, 2) + '\n');
+// Non-zero when any recipient failed, after every other recipient has been tried.
+if (failed.length) process.exitCode = 1;
