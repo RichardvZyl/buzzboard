@@ -1,0 +1,24 @@
+{
+  "note": "Example roster only. Copy to cli/roster/board-bots.json locally (gitignored) for real agents. Secret keys live in the OS credential store, never in a repo.",
+  "lane": "30617:0000000000000000000000000000000000000000000000000000000000000001:example-work",
+  "boardBots": [
+    {
+      "bot": "example-lead",
+      "type": "example-agent",
+      "display": "Example Lead Agent",
+      "pubkey": "0000000000000000000000000000000000000000000000000000000000000001",
+      "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsz53f8n",
+      "relayRole": "member",
+      "laneRole": "lane owner"
+    },
+    {
+      "bot": "example-reviewer",
+      "type": "example-agent",
+      "display": "Example Reviewer Agent",
+      "pubkey": "0000000000000000000000000000000000000000000000000000000000000002",
+      "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq2s9m54x",
+      "relayRole": "member",
+      "laneRole": "bot (lane channel member)"
+    }
+  ]
+}
