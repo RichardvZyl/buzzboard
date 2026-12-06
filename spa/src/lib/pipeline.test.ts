@@ -259,4 +259,35 @@ describe("dependency cycle detection & managed commands", () => {
     expect(submittedContent.behind).toBe(2);
     expect(submittedContent.state).toBe("diverged");
   });
+
+  it("setLanePipelinePins fails closed without relay.command unless explicit demo", async () => {
+    const signer = { pubkey: OWNER, signEvent: vi.fn() };
+    const lane: Lane = {
+      address: LANE_ADDR,
+      owner: OWNER,
+      repoId: "payments",
+      name: "Payments",
+      description: "",
+      channelId: null,
+      githubUrl: null,
+      syncAgent: null,
+      maintainers: [],
+      tags: [],
+    };
+    const pins = { implement: { agent: MAINTAINER, tier: "deep" as const } };
+
+    const relayNoCommand = { query: vi.fn(), submit: vi.fn(), command: undefined };
+    await expect(
+      setLanePipelinePins(relayNoCommand as never, signer as never, lane, pins),
+    ).rejects.toThrow(/managed \/board\/commands ingress/);
+    expect(relayNoCommand.submit).not.toHaveBeenCalled();
+
+    const demoRelay = { query: vi.fn(), submit: vi.fn(), command: undefined };
+    const demoSigner = {
+      pubkey: OWNER,
+      signEvent: vi.fn().mockReturnValue({ id: "0".repeat(64), kind: 1985 }),
+    };
+    await setLanePipelinePins(demoRelay as never, demoSigner as never, lane, pins, { demo: true });
+    expect(demoRelay.submit).toHaveBeenCalledTimes(1);
+  });
 });

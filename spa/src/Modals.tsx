@@ -619,7 +619,7 @@ export function PipelinePinsModal({ lane, agents, session, close, refresh }: {
           type="button"
           disabled={busy || !canSave}
           title={!canSave && saveDisabledReason ? saveDisabledReason : "Save pipeline pins"}
-          onClick={() => run(() => setLanePipelinePins(session.relay, session.signer, lane, pins))}
+          onClick={() => run(() => setLanePipelinePins(session.relay, session.signer, lane, pins, { demo: session.demo }))}
         >
           {busy ? "Saving…" : "Save pipeline pins"}
         </button>

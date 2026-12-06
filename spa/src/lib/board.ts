@@ -665,17 +665,22 @@ export async function setLanePipelinePins(
   signer: Signer,
   lane: Lane,
   pins: PipelinePins,
+  opts: { demo?: boolean } = {},
 ): Promise<void> {
   const clean = sanitizePipelinePins(pins);
   if (relay.command) {
     await relay.command("lane.setPipelinePins", { lane: lane.address, pins: clean });
     return;
   }
-  await relay.submit(signer.signEvent(KIND_LABEL, [
-    ["L", PIPELINE_PINS_NAMESPACE],
-    ["l", "pins", PIPELINE_PINS_NAMESPACE],
-    ["a", lane.address],
-  ], JSON.stringify({ pins: clean })));
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", PIPELINE_PINS_NAMESPACE],
+      ["l", "pins", PIPELINE_PINS_NAMESPACE],
+      ["a", lane.address],
+    ], JSON.stringify({ pins: clean })));
+    return;
+  }
+  throw new Error("Saving pipeline pins requires the managed /board/commands ingress.");
 }
 
 export async function syncLaneFork(
