@@ -198,3 +198,123 @@ export function wouldCreateCycle(
 }
 
 export { isValidStage, tagValue };
+
+
+export const BRANCH_NAMESPACE = "buzz-board-branch";
+export const LINKS_NAMESPACE = "buzz-board-links";
+
+export interface CardLink {
+  label: string;
+  url: string;
+}
+
+/**
+ * Validates a git branch name scoped to a lane's repo.
+ * Returns null if empty/cleared; throws on unsafe/invalid git ref characters.
+ */
+export function sanitizeBranchName(raw: string): string | null {
+  const b = raw.trim();
+  if (!b) return null;
+  if (
+    b.length > 200 ||
+    b.startsWith("-") ||
+    b.startsWith("/") ||
+    b.endsWith("/") ||
+    b.endsWith(".lock") ||
+    b.includes("..") ||
+    b.includes("//") ||
+    b.includes("@{") ||
+    /[\s~^:?*[\\\x00-\x1f\x7f]/.test(b)
+  ) {
+    throw new Error("Invalid git branch name.");
+  }
+  return b;
+}
+
+/** Builds a repo-scoped branch URL from a lane's GitHub URL and a card's branch. */
+export function branchUrl(githubUrl: string | null | undefined, branch: string | null | undefined): string | null {
+  if (!githubUrl || !branch) return null;
+  const base = githubUrl.trim().replace(/\.git$/, "").replace(/\/+$/, "");
+  if (!base) return null;
+  const encoded = branch.split("/").map(encodeURIComponent).join("/");
+  return `${base}/tree/${encoded}`;
+}
+
+export function isSafeLinkUrl(raw: string): boolean {
+  const u = raw.trim();
+  if (!u || u.length > 1000) return false;
+  if (/^buzz:\/\//i.test(u)) return true;
+  try {
+    const parsed = new URL(u);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeCardLinks(raw: unknown): CardLink[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CardLink[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const url = typeof obj.url === "string" ? obj.url.trim() : "";
+    if (!isSafeLinkUrl(url)) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const rawLabel = typeof obj.label === "string" ? obj.label.trim() : "";
+    const label = (rawLabel || url).slice(0, 80);
+    out.push({ label, url });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function resolveCardBranch(
+  events: SignedEvent[],
+  issueId: string,
+  actors: Set<string>,
+): string | null | undefined {
+  const normalized = new Set([...actors].map((a) => a.toLowerCase()));
+  const latest = events
+    .filter((ev) =>
+      ev.kind === KIND_LABEL &&
+      normalized.has(ev.pubkey.toLowerCase()) &&
+      ev.tags.some((t) => t[0] === "e" && t[1] === issueId) &&
+      ev.tags.some((t) => t[0] === "L" && t[1] === BRANCH_NAMESPACE),
+    )
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))
+    .pop();
+  if (!latest) return undefined;
+  const raw = tagValue(latest, "branch") ?? latest.content ?? "";
+  try {
+    return sanitizeBranchName(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCardLinks(
+  events: SignedEvent[],
+  issueId: string,
+  actors: Set<string>,
+): CardLink[] | undefined {
+  const normalized = new Set([...actors].map((a) => a.toLowerCase()));
+  const latest = events
+    .filter((ev) =>
+      ev.kind === KIND_LABEL &&
+      normalized.has(ev.pubkey.toLowerCase()) &&
+      ev.tags.some((t) => t[0] === "e" && t[1] === issueId) &&
+      ev.tags.some((t) => t[0] === "L" && t[1] === LINKS_NAMESPACE),
+    )
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))
+    .pop();
+  if (!latest) return undefined;
+  try {
+    const parsed = JSON.parse(latest.content || "{}") as { links?: unknown };
+    return sanitizeCardLinks(parsed?.links ?? parsed);
+  } catch {
+    return [];
+  }
+}

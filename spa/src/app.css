@@ -241,7 +241,8 @@ button.sm svg { font-size: 0.8rem; }
 .columns[hidden] { display: none; }
 .column {
   background: var(--well); border-radius: calc(var(--radius) - 2px);
-  padding: 0.45rem; min-height: 7.5rem; display: flex; flex-direction: column;
+  padding: 0.45rem; min-height: 7.5rem; min-width: 0; overflow: hidden;
+  display: flex; flex-direction: column;
 }
 .column-head {
   display: flex; justify-content: space-between; align-items: center;
@@ -260,7 +261,8 @@ button.sm svg { font-size: 0.8rem; }
 .dot-done { background: var(--green); }
 
 .cell {
-  display: grid; gap: 0.45rem; align-content: start; flex: 1;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.45rem; align-content: start; flex: 1;
+  min-width: 0;
   border-radius: calc(var(--radius) - 4px); padding: 0.1rem;
   transition: background 120ms ease, box-shadow 120ms ease;
 }
@@ -272,6 +274,7 @@ button.sm svg { font-size: 0.8rem; }
 .card {
   background: var(--card); border: 1px solid var(--border);
   border-radius: calc(var(--radius) - 3px); padding: 0.55rem 0.65rem;
+  min-width: 0; max-width: 100%;
   cursor: grab; font-size: 0.85rem; box-shadow: var(--shadow-card);
   transition: box-shadow 130ms ease, transform 130ms ease, border-color 130ms ease;
 }
@@ -280,14 +283,20 @@ button.sm svg { font-size: 0.8rem; }
   transform: translateY(-1px);
 }
 .card:active { cursor: grabbing; }
-.card-title { font-weight: 500; line-height: 1.35; }
-.card-meta { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.4rem; align-items: center; }
+.card-title { font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }
+.card-meta { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.4rem; align-items: center; min-width: 0; }
 .card-meta:empty { display: none; }
 .badge {
   display: inline-flex; align-items: center; gap: 0.28rem;
+  max-width: 100%; overflow-wrap: anywhere;
   padding: 0.1rem 0.45rem; border-radius: 5px; font-size: 0.7rem;
   background: var(--well); color: var(--muted-foreground); text-decoration: none;
 }
+.badge.branch-chip { color: var(--blue); border: 1px solid var(--border); }
+.badge.card-link-chip { color: var(--primary); border: 1px solid var(--border); }
+.card-links-list { display: grid; gap: 0.35rem; margin: 0.35rem 0; }
+.link-row { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 0.82rem; }
+.link-add-row { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 0.4rem; align-items: center; }
 .badge svg { font-size: 0.78rem; }
 .badge.blocked { background: var(--destructive-soft); color: var(--destructive); font-weight: 600; }
 .badge.assignee { background: var(--primary-soft); color: var(--primary); font-weight: 500; margin-left: auto; }

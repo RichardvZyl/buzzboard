@@ -143,6 +143,16 @@ function buildDemoEvents(now: number): { events: SignedEvent[]; simIssueId: stri
     ["L", "buzz-board-dependencies"], ["l", "depends-on", "buzz-board-dependencies"],
     ["e", chargeback.id], ["a", lane("payments")], ["depends-on", doneCard.id],
   ], ""));
+  events.push(fx(1985, me, now - 6340, [
+    ["L", "buzz-board-branch"], ["l", "branch", "buzz-board-branch"],
+    ["e", sim.id], ["a", lane("payments")], ["branch", "feat/webhook-backoff"],
+  ], "feat/webhook-backoff"));
+  events.push(fx(1985, me, now - 6330, [
+    ["L", "buzz-board-links"], ["l", "links", "buzz-board-links"],
+    ["e", synced.id], ["a", lane("payments")],
+  ], JSON.stringify({
+    links: [{ label: "PR #42", url: "https://github.com/acme/payments/pull/42" }],
+  })));
 
   // Demo per-repo pipeline pins (agent + tier/rung only; never model/provider)
   events.push(fx(1985, me, now - 7500, [
