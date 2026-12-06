@@ -187,22 +187,20 @@ every PR.
 
 [MIT](LICENSE)
 
-## Rich-server layout (canonical)
-
-On RICH-SERVER this fork is checked out as:
+## Repository layout (example)
 
 ```text
-repositories/RichardvZyl/buzzboard/
-  root/                         # base checkout (trunk sync only)
-  <worktree>/                   # feature worktrees beside root
+<repo-root>/
+  spa/                          # Static React SPA (served locally on :8401)
+  cli/                          # Bot CLI + example roster (copy *.example.json locally)
 ```
 
 | Piece | Path |
 |---|---|
 | SPA (served `:8401`) | `spa/` |
-| Bot CLI + roster | `cli/` |
-| Host config | `%LOCALAPPDATA%\buzz-board\` (not in git) |
-| Card events | Buzz relay / docker volume `buzz-server_pg` |
+| Bot CLI + example roster | `cli/` |
+| Host config | `%LOCALAPPDATA%\buzz-board\` (gitignored, outside repo) |
+| Card events | Your Buzz relay |
 
-Do **not** put board code under `Grok-Bot-Workspace` (scratch / import-export only).
+> **Public vs Private:** This public repo holds **examples only** and is **never deployed**. Private bot rosters, keys, and deployment configs belong in a private fork.
 

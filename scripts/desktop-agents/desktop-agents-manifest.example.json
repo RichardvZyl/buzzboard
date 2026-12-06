@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "note": "Example desktop-agent manifest only. Copy to desktop-agents-manifest.json locally (gitignored) for real environments.",
+  "relayUrlEnv": "BUZZ_RELAY_URL",
+  "defaultRelayUrlFile": "%LOCALAPPDATA%\\buzz-board\\config.json -> relayUrlFile",
+  "managedAgentsPath": "%APPDATA%\\xyz.block.buzz.app\\agents\\managed-agents.json",
+  "teamsPath": "%APPDATA%\\xyz.block.buzz.app\\agents\\teams.json",
+  "bridgeCommand": "node",
+  "bridgeScript": "scripts/desktop-agents/a2a-bridge-agent.mjs",
+  "teams": [
+    {
+      "id": "team:example-agents",
+      "name": "Example Agents",
+      "description": "Sample team for local testing.",
+      "memberSlugs": ["example-planner", "example-reviewer"]
+    }
+  ],
+  "agents": [
+    {
+      "slug": "example-planner",
+      "displayName": "Example Planner",
+      "kind": "a2a-peer",
+      "credential": "A2A/BUZZ_EXAMPLE_PLANNER_SECRET_KEY",
+      "a2aSlug": "example-planner",
+      "teams": ["team:example-agents"],
+      "modelOptions": [],
+      "systemPrompt": "You are an example planning agent."
+    },
+    {
+      "slug": "example-reviewer",
+      "displayName": "Example Reviewer",
+      "kind": "a2a-peer",
+      "credential": "A2A/BUZZ_EXAMPLE_REVIEWER_SECRET_KEY",
+      "a2aSlug": "example-reviewer",
+      "teams": ["team:example-agents"],
+      "modelOptions": [],
+      "systemPrompt": "You are an example review agent."
+    }
+  ]
+}
