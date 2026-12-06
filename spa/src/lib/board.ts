@@ -33,8 +33,21 @@ import {
   isArchiveLane,
   laneAddressBySlug,
   mergeLabels,
+  privilegedPubkeys,
   resolvePlacementSlug,
 } from "./overlays.ts";
+import {
+  FORK_STATUS_NAMESPACE,
+  PIPELINE_PINS_NAMESPACE,
+  resolveForkStatus,
+  resolvePipelinePins,
+  sanitizePipelinePins,
+  wouldCreateCycle,
+  type ForkStatus,
+  type PipelinePins,
+} from "./pipeline.ts";
+
+export * from "./pipeline.ts";
 
 export interface Lane {
   address: string;
@@ -51,6 +64,10 @@ export interface Lane {
   tags: string[][];
   /** archive / hidden-by-default board (slug archive, or buzz-archive / hidden tags) */
   hidden?: boolean;
+  /** per-repo pipeline stage pins ({ agent, tier } only; never model/provider) */
+  pipelinePins?: PipelinePins;
+  /** fork divergence status projected from buzz-board-fork-status */
+  forkStatus?: ForkStatus | null;
 }
 
 /** "https://github.com/owner/repo[...]" -> "owner/repo" */
@@ -391,13 +408,21 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
         : { events: await relay.query(statusFilters), complete: false }
       : { events: [], complete: false };
     const statuses = [...new Map([...byA, ...byE].map((ev) => [ev.id, ev])).values()];
-    const overlays = ids.length
-      ? await relay.query([
-        { kinds: [KIND_LABEL], "#e": ids, limit: 2000 },
-        { kinds: [KIND_LABEL], "#a": addresses, limit: 2000 },
-      ])
-      : [];
+    const overlays = await relay.query(
+      ids.length
+        ? [
+          { kinds: [KIND_LABEL], "#e": ids, limit: 2000 },
+          { kinds: [KIND_LABEL], "#a": addresses, limit: 2000 },
+        ]
+        : [{ kinds: [KIND_LABEL], "#a": addresses, limit: 2000 }],
+    );
     const overlayUniq = [...new Map(overlays.map((ev) => [ev.id, ev])).values()];
+
+    for (const lane of lanes) {
+      const priv = privilegedPubkeys([lane]);
+      lane.pipelinePins = resolvePipelinePins(overlayUniq, lane.address, priv);
+      lane.forkStatus = resolveForkStatus(overlayUniq, lane.address, priv);
+    }
 
     const laneByAddress = new Map(lanes.map((l) => [l.address, l]));
     for (const issue of issues) {
@@ -613,6 +638,81 @@ export async function saveCardDependencies(relay: Relay, signer: Signer, lane: L
     ["L", "buzz-board-dependencies"], ["l", "depends-on", "buzz-board-dependencies"], ["e", card.id], ["a", lane.address],
     ...ids.map((id) => ["depends-on", id]),
   ], ""));
+}
+
+export async function toggleCardDependency(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  card: Card,
+  prerequisiteId: string,
+  allCards: ReadonlyArray<Card>,
+): Promise<"added" | "removed"> {
+  const current = card.dependencies ?? [];
+  const exists = current.includes(prerequisiteId);
+  if (!exists && wouldCreateCycle(card.id, prerequisiteId, allCards)) {
+    throw new Error("Cannot link dependency: that link would create a cycle.");
+  }
+  const next = exists
+    ? current.filter((id) => id !== prerequisiteId)
+    : [...current, prerequisiteId];
+  await saveCardDependencies(relay, signer, lane, card, next.join(", "));
+  return exists ? "removed" : "added";
+}
+
+export async function setLanePipelinePins(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  pins: PipelinePins,
+  opts: { demo?: boolean } = {},
+): Promise<void> {
+  const clean = sanitizePipelinePins(pins);
+  if (relay.command) {
+    await relay.command("lane.setPipelinePins", { lane: lane.address, pins: clean });
+    return;
+  }
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", PIPELINE_PINS_NAMESPACE],
+      ["l", "pins", PIPELINE_PINS_NAMESPACE],
+      ["a", lane.address],
+    ], JSON.stringify({ pins: clean })));
+    return;
+  }
+  throw new Error("Saving pipeline pins requires the managed /board/commands ingress.");
+}
+
+export async function syncLaneFork(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  strategy: "auto" | "pr" = "auto",
+  opts: { demo?: boolean } = {},
+): Promise<void> {
+  if (relay.command) {
+    await relay.command("lane.syncFork", { lane: lane.address, strategy });
+    return;
+  }
+  // Demo relays expose no `command` endpoint: allow an explicit demo opt-in so
+  // the in-memory simulation can still record a sync request. Everywhere else
+  // fail closed — never forge an ahead:0/behind:0/state:in-sync status event
+  // via relay.submit, which would mask real divergence.
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", FORK_STATUS_NAMESPACE],
+      ["l", "sync-requested", FORK_STATUS_NAMESPACE],
+      ["a", lane.address],
+    ], JSON.stringify({
+      ...(lane.forkStatus ?? {}),
+      checkedAt: Math.floor(Date.now() / 1000),
+    })));
+    return;
+  }
+  throw new Error(
+    "Fork sync needs a relay with managed board commands (lane.syncFork). " +
+    "Pass { demo: true } only for the in-memory demo relay.",
+  );
 }
 
 export async function moveCard(

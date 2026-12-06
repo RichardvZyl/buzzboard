@@ -3,7 +3,9 @@ import { COLUMNS, COLUMN_LABELS, type Column } from "./lib/kinds";
 import {
   addBoardLinkToCanvas, assignCard, attachChannel, createCard, createLane, deleteLane,
   fetchMyChannels, fetchTicketComments, postTicketComment, githubSlug, laneBoardUrl, moveCard, saveCardDependencies, saveCardNotifications,
-  type Agent, type Card, type Lane,
+  setLanePipelinePins,
+  PIPELINE_STAGES, PIPELINE_STAGE_LABELS, ROUTING_TIERS, ROUTING_TIER_LABELS,
+  type Agent, type Card, type Lane, type PipelinePins, type PipelineStage, type RoutingTier,
 } from "./lib/board";
 import {
   NOTIFY_AGENT_SLUGS, NOTIFY_EVENTS, upsertSubscription,
@@ -543,6 +545,83 @@ export function DeleteLaneModal({ lane, cardCount, session, close, refresh }: {
         <button className="pill warn" disabled={busy || confirmName !== lane.name}
                 onClick={() => run(() => deleteLane(session.relay, session.signer, lane))}>
           {busy ? "Deleting…" : "Delete lane"}
+        </button>
+      </div>
+    </Overlay>
+  );
+}
+
+export function PipelinePinsModal({ lane, agents, session, close, refresh }: {
+  lane: Lane; agents: Agent[]; session: Session; close: () => void; refresh: () => Promise<void>;
+}) {
+  const [pins, setPins] = useState<PipelinePins>(() => ({ ...(lane.pipelinePins ?? {}) }));
+  const { busy, error, run } = useAction(close, refresh);
+  const canSave = Boolean(session.relay.command) || Boolean(session.demo);
+  const saveDisabledReason = session.demo || canSave
+    ? null
+    : "Saving pipeline pins needs a relay with managed board commands.";
+
+  const updateStage = (stage: PipelineStage, agent: string, tier: RoutingTier) => {
+    setPins((prev) => {
+      const next = { ...prev };
+      if (!agent) delete next[stage];
+      else next[stage] = { agent, tier };
+      return next;
+    });
+  };
+
+  return (
+    <Overlay close={close}>
+      <h2>Pipeline agent pins — {lane.name}</h2>
+      <p className="muted">
+        Pin an <strong>agent</strong> and <strong>routing tier/rung</strong> per stage.
+        Models, providers, and effort levels are never pinned here — the A2A router decision API resolves them dynamically at dispatch time.
+      </p>
+      <div className="pin-grid">
+        {PIPELINE_STAGES.map((stage) => {
+          const current = pins[stage];
+          const selectedAgent = current?.agent ?? "";
+          const selectedTier: RoutingTier = current?.tier ?? "standard";
+          return (
+            <div key={stage} className="pin-row">
+              <strong className="pin-stage-label">{PIPELINE_STAGE_LABELS[stage]}</strong>
+              <select
+                aria-label={`${PIPELINE_STAGE_LABELS[stage]} agent`}
+                value={selectedAgent}
+                onChange={(e) => updateStage(stage, e.target.value, selectedTier)}
+              >
+                <option value="">Auto (front-door default)</option>
+                {selectedAgent && !agents.some((a) => a.pubkey === selectedAgent) && (
+                  <option value={selectedAgent}>{selectedAgent} (not in agent list)</option>
+                )}
+                {agents.map((a) => (
+                  <option key={a.pubkey} value={a.pubkey}>{a.name}</option>
+                ))}
+              </select>
+              <select
+                aria-label={`${PIPELINE_STAGE_LABELS[stage]} tier`}
+                value={selectedTier}
+                disabled={!selectedAgent}
+                onChange={(e) => updateStage(stage, selectedAgent, e.target.value as RoutingTier)}
+              >
+                {ROUTING_TIERS.map((t) => (
+                  <option key={t} value={t}>{ROUTING_TIER_LABELS[t]}</option>
+                ))}
+              </select>
+            </div>
+          );
+        })}
+      </div>
+      {error && <div className="error">{error}</div>}
+      <div className="actions">
+        <button type="button" className="ghost" onClick={close}>Cancel</button>
+        <button
+          type="button"
+          disabled={busy || !canSave}
+          title={!canSave && saveDisabledReason ? saveDisabledReason : "Save pipeline pins"}
+          onClick={() => run(() => setLanePipelinePins(session.relay, session.signer, lane, pins, { demo: session.demo }))}
+        >
+          {busy ? "Saving…" : "Save pipeline pins"}
         </button>
       </div>
     </Overlay>
