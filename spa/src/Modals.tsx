@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import { COLUMNS, COLUMN_LABELS, type Column } from "./lib/kinds";
 import {
-  addBoardLinkToCanvas, assignCard, attachChannel, createCard, createLane, deleteLane,
-  fetchMyChannels, fetchTicketComments, postTicketComment, githubSlug, laneBoardUrl, moveCard, saveCardDependencies, saveCardNotifications,
-  type Agent, type Card, type Lane,
+  addBoardLinkToCanvas, assignCard, attachChannel, branchUrl, createCard, createLane, deleteLane,
+  fetchMyChannels, fetchTicketComments, postTicketComment, githubSlug, laneBoardUrl, moveCard,
+  saveCardBranch, saveCardDependencies, saveCardLinks, saveCardNotifications,
+  setLanePipelinePins,
+  PIPELINE_STAGES, PIPELINE_STAGE_LABELS, ROUTING_TIERS, ROUTING_TIER_LABELS,
+  type Agent, type Card, type CardLink, type Lane, type PipelinePins, type PipelineStage, type RoutingTier,
 } from "./lib/board";
 import {
   NOTIFY_AGENT_SLUGS, NOTIFY_EVENTS, upsertSubscription,
@@ -49,6 +52,7 @@ export function NewCardModal({ lane, session, syncAgentName, spinFrom, close, re
       : "",
   );
   const [labels, setLabels] = useState("");
+  const [branch, setBranch] = useState("");
   const [needsTriage, setNeedsTriage] = useState(Boolean(spinFrom));
   const [closeOriginal, setCloseOriginal] = useState(Boolean(spinFrom));
   const { busy, error, run } = useAction(close, refresh);
@@ -79,7 +83,7 @@ export function NewCardModal({ lane, session, syncAgentName, spinFrom, close, re
             return;
           }
           await createCard(session.relay, session.signer, lane, subject.trim(), body,
-            parsed, syncAgentName);
+            parsed, syncAgentName, branch);
           if (spinFrom && closeOriginal) {
             await moveCard(session.relay, session.signer, lane, spinFrom, "closed",
               { before: null, after: null });
@@ -92,6 +96,8 @@ export function NewCardModal({ lane, session, syncAgentName, spinFrom, close, re
                   onChange={(e) => setBody(e.target.value)} />
         <input placeholder="labels, comma-separated" value={labels}
                onChange={(e) => setLabels(e.target.value)} />
+        <input placeholder={`branch in ${lane.name} (optional, e.g. feat/my-fix)`} value={branch}
+               onChange={(e) => setBranch(e.target.value)} />
         <label className="check">
           <input type="checkbox" checked={needsTriage}
                  onChange={(e) => setNeedsTriage(e.target.checked)} />
@@ -213,7 +219,13 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
   const [purposeTitle, setPurposeTitle] = useState(card.subject);
   const [purposeBody, setPurposeBody] = useState(card.body);
   const [dependencies, setDependencies] = useState((card.dependencies ?? []).join(", "));
+  const [branch, setBranch] = useState(card.branch ?? "");
+  const [links, setLinks] = useState<CardLink[]>(() => [...(card.links ?? [])]);
+  const [newLinkLabel, setNewLinkLabel] = useState("");
+  const [newLinkUrl, setNewLinkUrl] = useState("");
   const canEditDependencies = [card.author, lane.owner, ...(lane.maintainers ?? [])].includes(session.signer.pubkey);
+  const canSaveManaged = Boolean(session.relay.command || session.demo);
+  const previewBranchUrl = branchUrl(lane.githubUrl, branch.trim() || null);
   const [assignee, setAssignee] = useState(card.assignee ?? "");
   const [dispatch, setDispatch] = useState(true);
   const [notifyOpen, setNotifyOpen] = useState(card.notifications.length > 0);
@@ -324,6 +336,92 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
           </button>}
         </div>
       )}
+      <div className="row">
+        <label>
+          Branch (in {lane.name}{lane.githubUrl ? ` · ${githubSlug(lane.githubUrl) ?? lane.repoId}` : ""})
+          <input
+            value={branch}
+            onChange={(e) => setBranch(e.target.value)}
+            placeholder="e.g. feat/my-change"
+            disabled={busy || !canSaveManaged}
+          />
+        </label>
+        <button
+          type="button"
+          disabled={busy || !canSaveManaged}
+          title={canSaveManaged ? "Link git branch to this card" : "Requires managed /board/commands ingress"}
+          onClick={() => run(async () => { await saveCardBranch(session.relay, session.signer, lane, card, branch, { demo: session.demo }); })}
+        >
+          Save branch
+        </button>
+      </div>
+      {previewBranchUrl && (
+        <p className="inline-link">
+          <a href={previewBranchUrl} target="_blank" rel="noreferrer">⎇ Open {branch.trim()} on GitHub</a>
+        </p>
+      )}
+      <fieldset>
+        <legend>Links</legend>
+        {links.length > 0 ? (
+          <div className="card-links-list">
+            {links.map((lnk) => (
+              <div key={lnk.url} className="link-row">
+                <a href={lnk.url} target="_blank" rel="noreferrer">🔗 {lnk.label}</a>
+                {canSaveManaged && (
+                  <button
+                    type="button"
+                    className="ghost sm"
+                    disabled={busy}
+                    onClick={() => {
+                      const next = links.filter((l) => l.url !== lnk.url);
+                      setLinks(next);
+                      void run(async () => { await saveCardLinks(session.relay, session.signer, lane, card, next, { demo: session.demo }); });
+                    }}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="muted">No links attached yet.</p>
+        )}
+        {canSaveManaged && (
+          <div className="link-add-row">
+            <input
+              aria-label="Link label"
+              placeholder="Label (e.g. PR #21)"
+              value={newLinkLabel}
+              onChange={(e) => setNewLinkLabel(e.target.value)}
+              disabled={busy}
+            />
+            <input
+              aria-label="Link URL"
+              placeholder="https://... or buzz://..."
+              value={newLinkUrl}
+              onChange={(e) => setNewLinkUrl(e.target.value)}
+              disabled={busy}
+            />
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={busy || !newLinkUrl.trim()}
+              onClick={() => {
+                const url = newLinkUrl.trim();
+                const label = (newLinkLabel.trim() || url).slice(0, 80);
+                const next = [...links.filter((l) => l.url !== url), { label, url }];
+                setLinks(next);
+                setNewLinkLabel("");
+                setNewLinkUrl("");
+                void run(async () => { await saveCardLinks(session.relay, session.signer, lane, card, next, { demo: session.demo }); });
+              }}
+            >
+              Add link
+            </button>
+          </div>
+        )}
+      </fieldset>
       {!card.blocked && (
         <p className="muted">
           Need a sharper version of this ticket?{" "}
@@ -543,6 +641,83 @@ export function DeleteLaneModal({ lane, cardCount, session, close, refresh }: {
         <button className="pill warn" disabled={busy || confirmName !== lane.name}
                 onClick={() => run(() => deleteLane(session.relay, session.signer, lane))}>
           {busy ? "Deleting…" : "Delete lane"}
+        </button>
+      </div>
+    </Overlay>
+  );
+}
+
+export function PipelinePinsModal({ lane, agents, session, close, refresh }: {
+  lane: Lane; agents: Agent[]; session: Session; close: () => void; refresh: () => Promise<void>;
+}) {
+  const [pins, setPins] = useState<PipelinePins>(() => ({ ...(lane.pipelinePins ?? {}) }));
+  const { busy, error, run } = useAction(close, refresh);
+  const canSave = Boolean(session.relay.command) || Boolean(session.demo);
+  const saveDisabledReason = session.demo || canSave
+    ? null
+    : "Saving pipeline pins needs a relay with managed board commands.";
+
+  const updateStage = (stage: PipelineStage, agent: string, tier: RoutingTier) => {
+    setPins((prev) => {
+      const next = { ...prev };
+      if (!agent) delete next[stage];
+      else next[stage] = { agent, tier };
+      return next;
+    });
+  };
+
+  return (
+    <Overlay close={close}>
+      <h2>Pipeline agent pins — {lane.name}</h2>
+      <p className="muted">
+        Pin an <strong>agent</strong> and <strong>routing tier/rung</strong> per stage.
+        Models, providers, and effort levels are never pinned here — the A2A router decision API resolves them dynamically at dispatch time.
+      </p>
+      <div className="pin-grid">
+        {PIPELINE_STAGES.map((stage) => {
+          const current = pins[stage];
+          const selectedAgent = current?.agent ?? "";
+          const selectedTier: RoutingTier = current?.tier ?? "standard";
+          return (
+            <div key={stage} className="pin-row">
+              <strong className="pin-stage-label">{PIPELINE_STAGE_LABELS[stage]}</strong>
+              <select
+                aria-label={`${PIPELINE_STAGE_LABELS[stage]} agent`}
+                value={selectedAgent}
+                onChange={(e) => updateStage(stage, e.target.value, selectedTier)}
+              >
+                <option value="">Auto (front-door default)</option>
+                {selectedAgent && !agents.some((a) => a.pubkey === selectedAgent) && (
+                  <option value={selectedAgent}>{selectedAgent} (not in agent list)</option>
+                )}
+                {agents.map((a) => (
+                  <option key={a.pubkey} value={a.pubkey}>{a.name}</option>
+                ))}
+              </select>
+              <select
+                aria-label={`${PIPELINE_STAGE_LABELS[stage]} tier`}
+                value={selectedTier}
+                disabled={!selectedAgent}
+                onChange={(e) => updateStage(stage, selectedAgent, e.target.value as RoutingTier)}
+              >
+                {ROUTING_TIERS.map((t) => (
+                  <option key={t} value={t}>{ROUTING_TIER_LABELS[t]}</option>
+                ))}
+              </select>
+            </div>
+          );
+        })}
+      </div>
+      {error && <div className="error">{error}</div>}
+      <div className="actions">
+        <button type="button" className="ghost" onClick={close}>Cancel</button>
+        <button
+          type="button"
+          disabled={busy || !canSave}
+          title={!canSave && saveDisabledReason ? saveDisabledReason : "Save pipeline pins"}
+          onClick={() => run(() => setLanePipelinePins(session.relay, session.signer, lane, pins, { demo: session.demo }))}
+        >
+          {busy ? "Saving…" : "Save pipeline pins"}
         </button>
       </div>
     </Overlay>

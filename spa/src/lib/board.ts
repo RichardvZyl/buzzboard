@@ -33,8 +33,28 @@ import {
   isArchiveLane,
   laneAddressBySlug,
   mergeLabels,
+  privilegedPubkeys,
   resolvePlacementSlug,
 } from "./overlays.ts";
+import {
+  BRANCH_NAMESPACE,
+  FORK_STATUS_NAMESPACE,
+  LINKS_NAMESPACE,
+  PIPELINE_PINS_NAMESPACE,
+  resolveCardBranch,
+  resolveCardLinks,
+  resolveForkStatus,
+  resolvePipelinePins,
+  sanitizeBranchName,
+  sanitizeCardLinks,
+  sanitizePipelinePins,
+  wouldCreateCycle,
+  type CardLink,
+  type ForkStatus,
+  type PipelinePins,
+} from "./pipeline.ts";
+
+export * from "./pipeline.ts";
 
 export interface Lane {
   address: string;
@@ -51,6 +71,10 @@ export interface Lane {
   tags: string[][];
   /** archive / hidden-by-default board (slug archive, or buzz-archive / hidden tags) */
   hidden?: boolean;
+  /** per-repo pipeline stage pins ({ agent, tier } only; never model/provider) */
+  pipelinePins?: PipelinePins;
+  /** fork divergence status projected from buzz-board-fork-status */
+  forkStatus?: ForkStatus | null;
 }
 
 /** "https://github.com/owner/repo[...]" -> "owner/repo" */
@@ -78,6 +102,8 @@ export interface Card {
   assignmentId?: string;
   threadLink: string | null;
   githubIssueUrl: string | null;
+  branch?: string | null;
+  links?: CardLink[];
   reviewReport?: string;
   /** Per-card Notify agents subscriptions (from status `notify` tags). */
   notifications: NotifySubscription[];
@@ -391,13 +417,21 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
         : { events: await relay.query(statusFilters), complete: false }
       : { events: [], complete: false };
     const statuses = [...new Map([...byA, ...byE].map((ev) => [ev.id, ev])).values()];
-    const overlays = ids.length
-      ? await relay.query([
-        { kinds: [KIND_LABEL], "#e": ids, limit: 2000 },
-        { kinds: [KIND_LABEL], "#a": addresses, limit: 2000 },
-      ])
-      : [];
+    const overlays = await relay.query(
+      ids.length
+        ? [
+          { kinds: [KIND_LABEL], "#e": ids, limit: 2000 },
+          { kinds: [KIND_LABEL], "#a": addresses, limit: 2000 },
+        ]
+        : [{ kinds: [KIND_LABEL], "#a": addresses, limit: 2000 }],
+    );
     const overlayUniq = [...new Map(overlays.map((ev) => [ev.id, ev])).values()];
+
+    for (const lane of lanes) {
+      const priv = privilegedPubkeys([lane]);
+      lane.pipelinePins = resolvePipelinePins(overlayUniq, lane.address, priv);
+      lane.forkStatus = resolveForkStatus(overlayUniq, lane.address, priv);
+    }
 
     const laneByAddress = new Map(lanes.map((l) => [l.address, l]));
     for (const issue of issues) {
@@ -426,6 +460,18 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
         .sort(statusRecency)[0];
       if (dependencyUpdate) card.dependencies = tagValues(dependencyUpdate, "depends-on")
         .filter((id) => /^[a-f0-9]{64}$/.test(id));
+      const initialBranchTag = tagValue(issue, "branch");
+      let initialBranch: string | null = null;
+      if (initialBranchTag) {
+        try { initialBranch = sanitizeBranchName(initialBranchTag); } catch { initialBranch = null; }
+      }
+      const overlaidBranch = resolveCardBranch(overlayUniq, issue.id, labelActors);
+      card.branch = overlaidBranch !== undefined ? overlaidBranch : initialBranch;
+      const initialLinks = sanitizeCardLinks(
+        issue.tags.filter((t) => t[0] === "r" && t[1]).map((t) => ({ url: t[1], label: t[2] || t[1] })),
+      );
+      const overlaidLinks = resolveCardLinks(overlayUniq, issue.id, labelActors);
+      card.links = overlaidLinks !== undefined ? overlaidLinks : initialLinks;
       const placedSlug = resolvePlacementSlug(overlayUniq, issue.id, lanes, nativeAddress);
       const nativeRepo = owning?.repoId.toLowerCase();
       const target = placedSlug
@@ -575,12 +621,15 @@ export async function createCard(
   relay: Relay, signer: Signer, lane: Lane,
   subject: string, body: string, labels: string[],
   syncAgentName?: string,
+  branch?: string,
 ): Promise<void> {
+  const cleanBranch = branch ? sanitizeBranchName(branch) : null;
   if (relay.command) return relay.command("ticket.create", {
-    lane: lane.address, title: subject, body, labels,
+    lane: lane.address, title: subject, body, labels, ...(cleanBranch ? { branch: cleanBranch } : {}),
   });
   const tags: string[][] = [["a", lane.address], ["p", lane.owner], ["subject", subject]];
   for (const label of labels) tags.push(["t", label]);
+  if (cleanBranch) tags.push(["branch", cleanBranch]);
   const issue = signer.signEvent(K.KIND_GIT_ISSUE, tags, body);
   await relay.submit(issue);
 
@@ -615,16 +664,158 @@ export async function saveCardDependencies(relay: Relay, signer: Signer, lane: L
   ], ""));
 }
 
+export async function toggleCardDependency(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  card: Card,
+  prerequisiteId: string,
+  allCards: ReadonlyArray<Card>,
+): Promise<"added" | "removed"> {
+  const current = card.dependencies ?? [];
+  const exists = current.includes(prerequisiteId);
+  if (!exists && wouldCreateCycle(card.id, prerequisiteId, allCards)) {
+    throw new Error("Cannot link dependency: that link would create a cycle.");
+  }
+  const next = exists
+    ? current.filter((id) => id !== prerequisiteId)
+    : [...current, prerequisiteId];
+  await saveCardDependencies(relay, signer, lane, card, next.join(", "));
+  return exists ? "removed" : "added";
+}
+
+export async function setLanePipelinePins(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  pins: PipelinePins,
+  opts: { demo?: boolean } = {},
+): Promise<void> {
+  const clean = sanitizePipelinePins(pins);
+  if (relay.command) {
+    await relay.command("lane.setPipelinePins", { lane: lane.address, pins: clean });
+    return;
+  }
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", PIPELINE_PINS_NAMESPACE],
+      ["l", "pins", PIPELINE_PINS_NAMESPACE],
+      ["a", lane.address],
+    ], JSON.stringify({ pins: clean })));
+    return;
+  }
+  throw new Error("Saving pipeline pins requires the managed /board/commands ingress.");
+}
+
+export async function syncLaneFork(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  strategy: "auto" | "pr" = "auto",
+  opts: { demo?: boolean } = {},
+): Promise<void> {
+  if (relay.command) {
+    await relay.command("lane.syncFork", { lane: lane.address, strategy });
+    return;
+  }
+  // Demo relays expose no `command` endpoint: allow an explicit demo opt-in so
+  // the in-memory simulation can still record a sync request. Everywhere else
+  // fail closed — never forge an ahead:0/behind:0/state:in-sync status event
+  // via relay.submit, which would mask real divergence.
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", FORK_STATUS_NAMESPACE],
+      ["l", "sync-requested", FORK_STATUS_NAMESPACE],
+      ["a", lane.address],
+    ], JSON.stringify({
+      ...(lane.forkStatus ?? {}),
+      checkedAt: Math.floor(Date.now() / 1000),
+    })));
+    return;
+  }
+  throw new Error(
+    "Fork sync needs a relay with managed board commands (lane.syncFork). " +
+    "Pass { demo: true } only for the in-memory demo relay.",
+  );
+}
+
+export async function saveCardBranch(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  card: Card,
+  branch: string,
+  opts: { demo?: boolean } = {},
+): Promise<string | null> {
+  const clean = sanitizeBranchName(branch);
+  if (relay.command) {
+    await relay.command("ticket.setBranch", { ticketId: card.id, lane: lane.address, branch: clean });
+    return clean;
+  }
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", BRANCH_NAMESPACE],
+      ["l", "branch", BRANCH_NAMESPACE],
+      ["e", card.id],
+      ["a", lane.address],
+      ...(clean ? [["branch", clean]] : []),
+    ], clean ?? ""));
+    return clean;
+  }
+  throw new Error("Linking a branch requires the managed /board/commands ingress.");
+}
+
+export async function saveCardLinks(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  card: Card,
+  links: CardLink[],
+  opts: { demo?: boolean } = {},
+): Promise<CardLink[]> {
+  const clean = sanitizeCardLinks(links);
+  if (relay.command) {
+    await relay.command("ticket.setLinks", { ticketId: card.id, lane: lane.address, links: clean });
+    return clean;
+  }
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", LINKS_NAMESPACE],
+      ["l", "links", LINKS_NAMESPACE],
+      ["e", card.id],
+      ["a", lane.address],
+    ], JSON.stringify({ links: clean })));
+    return clean;
+  }
+  throw new Error("Managing ticket links requires the managed /board/commands ingress.");
+}
+
 export async function moveCard(
   relay: Relay, signer: Signer, lane: Lane, card: Card,
-  column: Column, neighbors: { before: Card | null; after: Card | null },
+  column: Column, neighbors: { before: Card | null; after: Card | null; unrankedPrefix?: Card[] },
 ): Promise<void> {
   if (card.unmetDependencies?.length) throw new Error("Resolve or remove ticket dependencies before moving this ticket.");
   const { kind, labels } = COLUMN_TO_STATUS[column];
   if (relay.command) return relay.command("ticket.move", {
     ticketId: card.id, lane: lane.address, column, before: neighbors.before?.id, after: neighbors.after?.id,
   });
-  const rank = rankBetween(neighbors.before?.rank ?? "", neighbors.after?.rank ?? "");
+  let beforeRank = neighbors.before?.rank ?? "";
+  const afterRank = neighbors.after?.rank ?? "";
+  // Lazily anchor unranked cards above the drop target so dropping between
+  // unranked cards in Backlog preserves the exact visual insertion position.
+  for (const prev of neighbors.unrankedPrefix ?? []) {
+    if (prev.rank !== null) {
+      beforeRank = prev.rank;
+      continue;
+    }
+    const anchorRank = rankBetween(beforeRank, afterRank);
+    const prevSpec = COLUMN_TO_STATUS[prev.column];
+    const prevExtra: string[][] = prevSpec.labels.map((l) => ["t", l]);
+    prevExtra.push(["rank", anchorRank], ...notifyTags(prev.notifications));
+    await relay.submit(signer.signEvent(prevSpec.kind, statusTags(prev, lane, prevExtra), ""));
+    beforeRank = anchorRank;
+  }
+  const rank = rankBetween(beforeRank, afterRank);
   const extra: string[][] = labels.map((l) => ["t", l]);
   extra.push(["rank", rank]);
   // Keep notify tags on the moving status so a later non-notify status
