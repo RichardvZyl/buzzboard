@@ -291,3 +291,110 @@ describe("dependency cycle detection & managed commands", () => {
     expect(demoRelay.submit).toHaveBeenCalledTimes(1);
   });
 });
+
+
+import {
+  branchUrl,
+  resolveCardBranch,
+  resolveCardLinks,
+  sanitizeBranchName,
+  sanitizeCardLinks,
+} from "./pipeline.ts";
+import { moveCard, saveCardBranch, saveCardLinks } from "./board.ts";
+
+describe("card branch & links + backlog reorder", () => {
+  it("validates git branch names and builds repo-scoped branch URLs", () => {
+    expect(sanitizeBranchName("  feat/my-fix  ")).toBe("feat/my-fix");
+    expect(sanitizeBranchName("   ")).toBeNull();
+    expect(() => sanitizeBranchName("bad..branch")).toThrow(/Invalid git branch/);
+    expect(() => sanitizeBranchName("-bad")).toThrow(/Invalid git branch/);
+    expect(() => sanitizeBranchName("has space")).toThrow(/Invalid git branch/);
+
+    expect(branchUrl("https://github.com/RichardvZyl/buzzboard.git", "feat/a b")).toBe(
+      "https://github.com/RichardvZyl/buzzboard/tree/feat/a%20b",
+    );
+    expect(branchUrl(null, "main")).toBeNull();
+  });
+
+  it("sanitizes card links and resolves kind 1985 branch & links overlays", () => {
+    expect(sanitizeCardLinks([
+      { label: "PR #21", url: "https://github.com/RichardvZyl/buzzboard/pull/21" },
+      { label: "Evil", url: "javascript:alert(1)" },
+      { label: "Buzz", url: "buzz://message?id=1" },
+    ])).toEqual([
+      { label: "PR #21", url: "https://github.com/RichardvZyl/buzzboard/pull/21" },
+      { label: "Buzz", url: "buzz://message?id=1" },
+    ]);
+
+    const priv = new Set([OWNER]);
+    const issueId = "f".repeat(64);
+    const events: SignedEvent[] = [
+      ev(OWNER, 100, [["L", "buzz-board-branch"], ["e", issueId], ["branch", "feat/one"]], "feat/one", "a".repeat(64)),
+      ev(OWNER, 200, [["L", "buzz-board-links"], ["e", issueId]], JSON.stringify({
+        links: [{ label: "Docs", url: "https://example.com/docs" }],
+      }), "b".repeat(64)),
+    ];
+    expect(resolveCardBranch(events, issueId, priv)).toBe("feat/one");
+    expect(resolveCardLinks(events, issueId, priv)).toEqual([{ label: "Docs", url: "https://example.com/docs" }]);
+  });
+
+  it("saveCardBranch and saveCardLinks fail closed without relay.command unless demo", async () => {
+    const signer = { pubkey: OWNER, signEvent: vi.fn() };
+    const lane: Lane = {
+      address: LANE_ADDR, owner: OWNER, repoId: "payments", name: "Payments",
+      description: "", channelId: null, githubUrl: null, syncAgent: null, maintainers: [], tags: [],
+    };
+    const card: Card = {
+      id: "1".repeat(64), subject: "T", body: "", labels: [], author: OWNER,
+      createdAt: 1, updatedAt: 1, column: "backlog", blocked: false, rank: null,
+      assignee: null, threadLink: null, githubIssueUrl: null, notifications: [],
+    };
+
+    const noCmd = { query: vi.fn(), submit: vi.fn(), command: undefined };
+    await expect(saveCardBranch(noCmd as never, signer as never, lane, card, "feat/x")).rejects.toThrow(/managed \/board\/commands/);
+    await expect(saveCardLinks(noCmd as never, signer as never, lane, card, [])).rejects.toThrow(/managed \/board\/commands/);
+
+    const cmd = vi.fn().mockResolvedValue(undefined);
+    const withCmd = { query: vi.fn(), submit: vi.fn(), command: cmd };
+    await saveCardBranch(withCmd as never, signer as never, lane, card, "feat/x");
+    expect(cmd).toHaveBeenCalledWith("ticket.setBranch", { ticketId: card.id, lane: LANE_ADDR, branch: "feat/x" });
+    await saveCardLinks(withCmd as never, signer as never, lane, card, [{ label: "PR", url: "https://github.com/a/b/pull/1" }]);
+    expect(cmd).toHaveBeenCalledWith("ticket.setLinks", {
+      ticketId: card.id, lane: LANE_ADDR, links: [{ label: "PR", url: "https://github.com/a/b/pull/1" }],
+    });
+  });
+
+  it("moveCard anchors unranked prefix cards in non-command mode so backlog reorder sticks", async () => {
+    const submitted: Array<{ tags: string[][] }> = [];
+    const relay = {
+      query: vi.fn(),
+      submit: vi.fn(async (e: { tags: string[][] }) => { submitted.push(e); }),
+    };
+    const signer = {
+      pubkey: OWNER,
+      signEvent: vi.fn((kind: number, tags: string[][], content: string) => ({ kind, tags, content })),
+    };
+    const lane: Lane = {
+      address: LANE_ADDR, owner: OWNER, repoId: "payments", name: "Payments",
+      description: "", channelId: null, githubUrl: null, syncAgent: null, maintainers: [], tags: [],
+    };
+    const mk = (id: string, rank: string | null): Card => ({
+      id, subject: id, body: "", labels: [], author: OWNER,
+      createdAt: 1, updatedAt: 1, column: "backlog", blocked: false, rank,
+      assignee: null, threadLink: null, githubIssueUrl: null, notifications: [],
+    });
+    const u1 = mk("1".repeat(64), null);
+    const u2 = mk("2".repeat(64), null);
+    const moving = mk("3".repeat(64), null);
+
+    await moveCard(relay as never, signer as never, lane, moving, "backlog", {
+      before: null,
+      after: null,
+      unrankedPrefix: [u1, u2],
+    });
+
+    expect(submitted).toHaveLength(3);
+    const ranks = submitted.map((e) => e.tags.find((t) => t[0] === "rank")?.[1] ?? "");
+    expect(ranks[0] < ranks[1] && ranks[1] < ranks[2]).toBe(true);
+  });
+});

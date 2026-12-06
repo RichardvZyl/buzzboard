@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type MutableRefObject } from "react";
 import { COLUMNS, COLUMN_LABELS, type Column } from "./lib/kinds";
 import {
-  addBoardLinkToCanvas, laneBoardUrl, moveCard,
+  addBoardLinkToCanvas, branchUrl, laneBoardUrl, moveCard,
   PIPELINE_STAGES, PIPELINE_STAGE_LABELS, ROUTING_TIER_LABELS,
   syncLaneFork, toggleCardDependency,
   type Agent, type BoardData, type Card, type ForkStatus, type Lane,
@@ -196,15 +196,21 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       if (e.clientY < rect.top + rect.height / 2) { index = i; break; }
     }
     const target = all.filter((c) => c.column === column && !c.unmetDependencies?.length && c.id !== card.id);
-    // nearest *ranked* neighbors — unranked cards can't anchor a rank
+    const visualBefore = index > 0 ? target[index - 1] ?? null : null;
+    const visualAfter = index < target.length ? target[index] ?? null : null;
+    // Ranked anchors + unranked prefix (for direct/demo fallback when dropping among unranked cards)
     const before = target.slice(0, index).reverse().find((c) => c.rank !== null) ?? null;
     const after = target.slice(index).find((c) => c.rank !== null) ?? null;
+    const unrankedPrefix = target.slice(0, index).filter((c) => c.rank === null);
 
     // move locally right now; publish + reconcile in the background
     const rank = rankBetween(before?.rank ?? "", after?.rank ?? "");
     if (session.demo) optimisticMove(lane.address, card.id, column, rank);
     busyRef.current = true; // hold off polling until the relay has the event
-    moveCard(session.relay, session.signer, lane, card, column, { before, after })
+    const neighbors = typeof session.relay.command === "function"
+      ? { before: visualBefore, after: visualAfter }
+      : { before, after, unrankedPrefix };
+    moveCard(session.relay, session.signer, lane, card, column, neighbors)
       .then(() => refresh())
       .catch((err) => { alert(String(err)); return refresh(); })
       .finally(() => { busyRef.current = modal.kind !== "none"; });
@@ -518,6 +524,25 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                             <span className="badge blocked"><AlertIcon />Blocked</span>
                           )}
                           {card.labels.map((l) => <span key={l} className="badge">{l}</span>)}
+                          {card.branch && (() => {
+                            const href = branchUrl(lane.githubUrl, card.branch);
+                            return href ? (
+                              <a href={href} className="badge branch-chip mono" target="_blank" rel="noreferrer"
+                                 onClick={(e) => e.stopPropagation()} title={`Branch in ${lane.name}: ${card.branch}`}>
+                                ⎇ {card.branch}
+                              </a>
+                            ) : (
+                              <span className="badge branch-chip mono" title={`Branch: ${card.branch}`}>
+                                ⎇ {card.branch}
+                              </span>
+                            );
+                          })()}
+                          {(card.links ?? []).map((lnk) => (
+                            <a key={lnk.url} href={lnk.url} className="badge card-link-chip" target="_blank" rel="noreferrer"
+                               onClick={(e) => e.stopPropagation()} title={lnk.url}>
+                              🔗 {lnk.label}
+                            </a>
+                          ))}
                           {card.threadLink && (session.demo ? (
                             <button className="icon-btn sm" title="Agent thread (demo)"
                                     onClick={(e) => {
