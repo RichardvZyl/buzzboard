@@ -2,7 +2,9 @@ import { useEffect, useId, useRef, useState, type MutableRefObject } from "react
 import { COLUMNS, COLUMN_LABELS, type Column } from "./lib/kinds";
 import {
   addBoardLinkToCanvas, laneBoardUrl, moveCard,
-  type Agent, type BoardData, type Card, type Lane,
+  PIPELINE_STAGES, PIPELINE_STAGE_LABELS, ROUTING_TIER_LABELS,
+  syncLaneFork, toggleCardDependency,
+  type Agent, type BoardData, type Card, type ForkStatus, type Lane,
 } from "./lib/board";
 import { readCollapsedLanes, writeCollapsedLanes } from "./lib/collapsedLanes";
 import { rankBetween } from "./lib/rank";
@@ -15,7 +17,9 @@ import type { Signer } from "./lib/nostr";
 import type { Relay } from "./lib/relay";
 import {
   CardModal, DemoThreadModal, NewCardModal, NewLaneModal, AttachChannelModal, DeleteLaneModal,
+  PipelinePinsModal,
 } from "./Modals";
+import { DependencyOverlay } from "./DependencyOverlay";
 
 export interface Session {
   relay: Relay;
@@ -39,6 +43,7 @@ type Modal =
   | { kind: "new-lane" }
   | { kind: "attach-channel"; lane: Lane }
   | { kind: "delete-lane"; lane: Lane }
+  | { kind: "pipeline-pins"; lane: Lane }
   | { kind: "demo-thread"; card: Card };
 
 export function Board({ data, session, refresh, busyRef, optimisticMove }: {
@@ -67,8 +72,13 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       .map((card) => ({ card, lane })),
   ).sort((a, b) => (b.card.columnChangedAt ?? b.card.updatedAt) - (a.card.columnChangedAt ?? a.card.updatedAt)
     || a.card.id.localeCompare(b.card.id)) : [];
+  const [linkMode, setLinkMode] = useState(false);
+  const [linkSource, setLinkSource] = useState<{ cardId: string; laneAddress: string } | null>(null);
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
+  const [syncingLane, setSyncingLane] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const dragging = useRef<{ cardId: string; lane: string } | null>(null);
+  const laneGridRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -76,14 +86,20 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       if (e.key === "/" && !typing) {
         e.preventDefault();
         searchRef.current?.focus();
-      } else if (e.key === "Escape" && e.target === searchRef.current) {
-        setQuery("");
-        searchRef.current?.blur();
+      } else if (e.key === "Escape") {
+        if (linkSource || linkMode) {
+          setLinkSource(null);
+          setLinkMode(false);
+          setLinkNotice(null);
+        } else if (e.target === searchRef.current) {
+          setQuery("");
+          searchRef.current?.blur();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [linkSource, linkMode]);
 
   function setCollapsed(update: (previous: Set<string>) => Set<string>) {
     setCollapsedLanes((previous) => {
@@ -234,6 +250,19 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
               Show archive
             </label>
           )}
+          <button
+            type="button"
+            className={`ghost sm${linkMode || linkSource ? " active-toggle" : ""}`}
+            title="Click a prerequisite card, then click a dependent card (or Cmd/Ctrl+click any card)"
+            onClick={() => {
+              setLinkMode((v) => !v);
+              setLinkSource(null);
+              setLinkNotice(null);
+            }}
+          >
+            {linkSource ? "Pick target card… (Esc cancels)" : linkMode ? "Link mode: pick prerequisite" : "Link dependencies"}
+          </button>
+          {linkNotice && <span className="muted">{linkNotice}</span>}
         </div>
       )}
       {data.lanes.length === 0 && (
@@ -281,13 +310,64 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                 </div>
               </div>
               {lane.description && <p className="lane-desc">{lane.description}</p>}
+              <div className="lane-controls-row">
+                {lane.forkStatus && (
+                  <ForkStatusControl
+                    fork={lane.forkStatus}
+                    syncing={syncingLane === lane.address}
+                    onSync={async () => {
+                      setSyncingLane(lane.address);
+                      try {
+                        await syncLaneFork(session.relay, session.signer, lane, "auto");
+                        await refresh();
+                      } catch (err) {
+                        alert(String(err));
+                      } finally {
+                        setSyncingLane(null);
+                      }
+                    }}
+                  />
+                )}
+                <div className="pipeline-pin-bar" role="group" aria-label={`Pipeline pins for ${lane.name}`}>
+                  {PIPELINE_STAGES.map((stage) => {
+                    const pin = lane.pipelinePins?.[stage];
+                    return (
+                      <button
+                        key={stage}
+                        type="button"
+                        className={`pin-chip${pin ? " pinned" : ""}`}
+                        title={pin
+                          ? `${PIPELINE_STAGE_LABELS[stage]}: ${nameOf(pin.agent)} (${ROUTING_TIER_LABELS[pin.tier]} tier) — click to edit`
+                          : `${PIPELINE_STAGE_LABELS[stage]}: Auto-routed — click to pin agent & tier`}
+                        onClick={() => setModal({ kind: "pipeline-pins", lane })}
+                      >
+                        <span className="pin-stage">{PIPELINE_STAGE_LABELS[stage]}</span>
+                        <span className="pin-val">
+                          {pin ? `${nameOf(pin.agent)} · ${ROUTING_TIER_LABELS[pin.tier]}` : "Auto"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
             <button className="ghost sm" onClick={() => newCard(lane)}>
               <PlusIcon />Card
             </button>
           </div>
-          <div className="columns" id={`${boardId}-${lane.address}`}
-               hidden={collapsedLanes.has(lane.address)}>
+          <div
+            className="columns"
+            id={`${boardId}-${lane.address}`}
+            ref={(el) => { laneGridRefs.current.set(lane.address, el); }}
+            hidden={collapsedLanes.has(lane.address)}
+          >
+            {!collapsedLanes.has(lane.address) && (
+              <DependencyOverlay
+                containerRef={{ current: laneGridRefs.current.get(lane.address) ?? null }}
+                cards={data.cards.get(lane.address) ?? []}
+                linkSourceId={linkSource?.laneAddress === lane.address ? linkSource.cardId : null}
+              />
+            )}
             {[...COLUMNS.filter((col) => col !== "closed"), "blocked" as const].map((col) => {
               const cell = (data.cards.get(lane.address) ?? []).filter((card) => {
                 if (card.column === "closed") return false;
@@ -319,7 +399,7 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                       <div
                         key={card.id}
                         data-card={card.id}
-                        className="card"
+                        className={`card${linkSource?.cardId === card.id ? " dep-link-source" : ""}`}
                         draggable={!card.unmetDependencies?.length}
                         onDragStart={() => {
                           busyRef.current = true;
@@ -330,7 +410,36 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                           dragging.current = null;
                           setDropTarget(null);
                         }}
-                        onClick={() => setModal({ kind: "card", card, lane })}
+                        onClick={(e) => {
+                          if (e.metaKey || e.ctrlKey || linkMode || linkSource) {
+                            e.preventDefault();
+                            if (!linkSource) {
+                              setLinkSource({ cardId: card.id, laneAddress: lane.address });
+                              setLinkNotice(`Selected prerequisite "${card.subject}". Click dependent card.`);
+                              return;
+                            }
+                            if (linkSource.laneAddress !== lane.address) {
+                              setLinkNotice("Dependencies must link cards within the same lane.");
+                              return;
+                            }
+                            if (linkSource.cardId === card.id) {
+                              setLinkSource(null);
+                              setLinkNotice(null);
+                              return;
+                            }
+                            const laneCards = data.cards.get(lane.address) ?? [];
+                            const prereqId = linkSource.cardId;
+                            setLinkSource(null);
+                            toggleCardDependency(session.relay, session.signer, lane, card, prereqId, laneCards)
+                              .then((res) => {
+                                setLinkNotice(res === "added" ? "Dependency linked." : "Dependency unlinked.");
+                                return refresh();
+                              })
+                              .catch((err) => setLinkNotice(err instanceof Error ? err.message : String(err)));
+                            return;
+                          }
+                          setModal({ kind: "card", card, lane });
+                        }}
                       >
                         <div className="card-title">
                           <span className="muted" title="Position in this column">{index + 1}. </span>
@@ -422,7 +531,53 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                          session={session}
                          close={() => setModal({ kind: "none" })} refresh={refresh} />
       )}
+      {modal.kind === "pipeline-pins" && (
+        <PipelinePinsModal lane={modal.lane} agents={agentsForLane(data.agents, modal.lane)}
+                           session={session}
+                           close={() => setModal({ kind: "none" })} refresh={refresh} />
+      )}
     </main>
+  );
+}
+
+function ForkStatusControl({ fork, syncing, onSync }: {
+  fork: ForkStatus;
+  syncing: boolean;
+  onSync: () => void;
+}) {
+  const label = fork.state === "in-sync"
+    ? "In sync"
+    : fork.state === "ahead"
+      ? `↑ ${fork.ahead} ahead`
+      : fork.state === "behind"
+        ? `↓ ${fork.behind} behind`
+        : fork.state === "diverged"
+          ? `↑ ${fork.ahead} ahead · ↓ ${fork.behind} behind`
+          : "Fork status unknown";
+
+  const titleParts = [
+    fork.upstreamUrl ? `Upstream: ${fork.upstreamUrl} (${fork.upstreamRef ?? "main"})` : null,
+    fork.defaultRef ? `Default: ${fork.defaultRef}` : null,
+    fork.forkRef ? `Fork: ${fork.forkRef}` : null,
+    fork.exceptionsNote ? `Exceptions: ${fork.exceptionsNote}` : null,
+    "Sync runs Leg 1 (upstream → default) then Leg 2 (default → fork) as separate single-PRs.",
+  ].filter(Boolean);
+
+  return (
+    <div className="fork-control" title={titleParts.join("\n")}>
+      <span className={`fork-badge fork-${fork.state}`}>{label}</span>
+      {fork.state !== "in-sync" && (
+        <button type="button" className="ghost sm fork-sync-btn" disabled={syncing} onClick={onSync}>
+          {syncing ? "Syncing…" : "Sync fork"}
+        </button>
+      )}
+      {fork.leg1PrUrl && (
+        <a className="fork-pr-link" href={fork.leg1PrUrl} target="_blank" rel="noreferrer">Leg 1 PR</a>
+      )}
+      {fork.leg2PrUrl && (
+        <a className="fork-pr-link" href={fork.leg2PrUrl} target="_blank" rel="noreferrer">Leg 2 PR</a>
+      )}
+    </div>
   );
 }
 

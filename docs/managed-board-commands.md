@@ -28,6 +28,8 @@ Never pass caller-supplied actor or GitHub visibility through as authority.
 | `lane.create` | name, description, agentPubkeys. The service creates a private repository |
 | `lane.attachChannel`, `lane.delete` | lane, plus channelId for attach |
 | `lane.linkCanvas` | channelId, boardUrl |
+| `lane.setPipelinePins` | lane, pins (`{ [stage]: { agent, tier } \| null }`; stages: `triage`, `plan`, `implement`, `review`, `qa`, `integrate`; tier: `fast` \| `standard` \| `deep`, never model/provider) |
+| `lane.syncFork` | lane, strategy (`"auto"` \| `"pr"`). Runs Leg 1 (`upstream/<default>` → `origin/<default>`) then Leg 2 (`origin/<default>` → fork/`fully-merged`), each as a single self-contained PR per ADR 0001 |
 | `ticket.create` | lane, title, body, labels. Return ticketId and workspace provisioning state |
 | `ticket.spinOff` | ticketId, lane, title, body, labels, closeOriginal |
 | `ticket.setPurpose` | ticketId, title, body. Persist initial purpose commit SHA |
@@ -45,6 +47,11 @@ Project title/context changes as authorized kind 1985 events with namespace
 Project dependencies using the existing `buzz-board-dependencies` namespace,
 with the full current set in repeated `depends-on` tags. An empty set clears
 the dependencies.
+Project per-lane pipeline pins as authorized kind 1985 events with namespace
+`buzz-board-pipeline-pins` (lane `a` tag, JSON `{ pins }` in content containing
+only `{ agent, tier }` — never model/provider/effort). Project fork divergence
+status as authorized kind 1985 events with namespace `buzz-board-fork-status`
+(lane `a` tag, JSON `{ upstreamUrl, upstreamRef, defaultRef, forkRef, ahead, behind, state, exceptionsNote, leg1PrUrl, leg2PrUrl, checkedAt }` in content).
 
 The CLI's generic operation accepts an input JSON file:
 

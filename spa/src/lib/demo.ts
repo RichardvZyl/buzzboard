@@ -132,7 +132,54 @@ function buildDemoEvents(now: number): { events: SignedEvent[]; simIssueId: stri
 
   const doneCard = card("payments", "Migrate billing webhooks to v2", now - 8600, []);
   status(doneCard, "payments", K.KIND_STATUS_RESOLVED, now - 6000, null);
-  card("payments", "Chargeback email templates", now - 6500, ["design"]);
+  const chargeback = card("payments", "Chargeback email templates", now - 6500, ["design"]);
+
+  // Demo dependencies (for visual SVG dependency overlay)
+  events.push(fx(1985, me, now - 6400, [
+    ["L", "buzz-board-dependencies"], ["l", "depends-on", "buzz-board-dependencies"],
+    ["e", blocked.id], ["a", lane("payments")], ["depends-on", sim.id],
+  ], ""));
+  events.push(fx(1985, me, now - 6350, [
+    ["L", "buzz-board-dependencies"], ["l", "depends-on", "buzz-board-dependencies"],
+    ["e", chargeback.id], ["a", lane("payments")], ["depends-on", doneCard.id],
+  ], ""));
+
+  // Demo per-repo pipeline pins (agent + tier/rung only; never model/provider)
+  events.push(fx(1985, me, now - 7500, [
+    ["L", "buzz-board-pipeline-pins"], ["l", "pins", "buzz-board-pipeline-pins"], ["a", lane("payments")],
+  ], JSON.stringify({
+    pins: {
+      implement: { agent: bumble.pubkey, tier: "standard" },
+      review: { agent: honey.pubkey, tier: "deep" },
+    },
+  })));
+
+  // Demo fork divergence status (sequential Leg 1 -> Leg 2 syncable)
+  events.push(fx(1985, me, now - 7400, [
+    ["L", "buzz-board-fork-status"], ["l", "status", "buzz-board-fork-status"], ["a", lane("payments")],
+  ], JSON.stringify({
+    upstreamUrl: "https://github.com/upstream/payments",
+    upstreamRef: "main",
+    defaultRef: "main",
+    forkRef: "fully-merged",
+    ahead: 3,
+    behind: 2,
+    state: "diverged",
+    exceptionsNote: "Preserves custom multi-tenant ledger guard + billing adapter",
+    checkedAt: now - 120,
+  })));
+  events.push(fx(1985, me, now - 7400, [
+    ["L", "buzz-board-fork-status"], ["l", "status", "buzz-board-fork-status"], ["a", lane("mobile-app")],
+  ], JSON.stringify({
+    upstreamUrl: "https://github.com/acme/mobile-app",
+    upstreamRef: "main",
+    defaultRef: "main",
+    forkRef: "fully-merged",
+    ahead: 0,
+    behind: 0,
+    state: "in-sync",
+    checkedAt: now - 120,
+  })));
 
   // --- Mobile app ---
   const push = card("mobile-app", "Push notifications for blocked cards", now - 7300, ["feature"]);
