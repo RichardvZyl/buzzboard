@@ -591,6 +591,9 @@ export function PipelinePinsModal({ lane, agents, session, close, refresh }: {
                 onChange={(e) => updateStage(stage, e.target.value, selectedTier)}
               >
                 <option value="">Auto (front-door default)</option>
+                {selectedAgent && !agents.some((a) => a.pubkey === selectedAgent) && (
+                  <option value={selectedAgent}>{selectedAgent} (not in agent list)</option>
+                )}
                 {agents.map((a) => (
                   <option key={a.pubkey} value={a.pubkey}>{a.name}</option>
                 ))}

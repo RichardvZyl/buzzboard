@@ -201,13 +201,13 @@ describe("dependency cycle detection & managed commands", () => {
       implement: { agent: MAINTAINER, tier: "deep" },
     });
     expect(command).toHaveBeenCalledWith("lane.setPipelinePins", {
-      lane: "payments",
+      lane: LANE_ADDR,
       pins: { implement: { agent: MAINTAINER, tier: "deep" } },
     });
 
     await syncLaneFork(relay as never, signer as never, lane, "auto");
     expect(command).toHaveBeenCalledWith("lane.syncFork", {
-      lane: "payments",
+      lane: LANE_ADDR,
       strategy: "auto",
     });
 

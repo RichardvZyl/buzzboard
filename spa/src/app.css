@@ -437,6 +437,7 @@ legend {
 .dep-edge.unmet { stroke: var(--yellow); stroke-dasharray: 4 3; opacity: 0.92; }
 .dep-edge.highlighted { stroke-width: 2.6; opacity: 1; }
 .card.dep-link-source { outline: 2px solid var(--primary); outline-offset: 2px; }
+.card-link-btn { margin-bottom: 0.35rem; }
 button.ghost.active-toggle { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
 
 .lane-controls-row {

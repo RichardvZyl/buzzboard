@@ -75,6 +75,7 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
   const [linkMode, setLinkMode] = useState(false);
   const [linkSource, setLinkSource] = useState<{ cardId: string; laneAddress: string } | null>(null);
   const [linkNotice, setLinkNotice] = useState<string | null>(null);
+  const [linkBusy, setLinkBusy] = useState(false);
   const [syncingLane, setSyncingLane] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const dragging = useRef<{ cardId: string; lane: string } | null>(null);
@@ -207,6 +208,39 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       .then(() => refresh())
       .catch((err) => { alert(String(err)); return refresh(); })
       .finally(() => { busyRef.current = modal.kind !== "none"; });
+  }
+
+  function selectLinkCard(lane: Lane, card: Card) {
+    if (linkBusy) {
+      setLinkNotice("Saving dependency…");
+      return;
+    }
+    if (!linkSource) {
+      setLinkSource({ cardId: card.id, laneAddress: lane.address });
+      setLinkNotice(`Selected prerequisite "${card.subject}". Click dependent card.`);
+      return;
+    }
+    if (linkSource.laneAddress !== lane.address) {
+      setLinkNotice("Dependencies must link cards within the same lane.");
+      return;
+    }
+    if (linkSource.cardId === card.id) {
+      setLinkSource(null);
+      setLinkNotice(null);
+      return;
+    }
+    const boardCards = [...data.cards.values()].flat();
+    const prereqId = linkSource.cardId;
+    setLinkSource(null);
+    setLinkBusy(true);
+    setLinkNotice("Saving dependency…");
+    toggleCardDependency(session.relay, session.signer, lane, card, prereqId, boardCards)
+      .then((res) => {
+        setLinkNotice(res === "added" ? "Dependency linked." : "Dependency unlinked.");
+        return refresh();
+      })
+      .catch((err) => setLinkNotice(err instanceof Error ? err.message : String(err)))
+      .finally(() => setLinkBusy(false));
   }
 
   return (
@@ -441,34 +475,30 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                         onClick={(e) => {
                           if (e.metaKey || e.ctrlKey || linkMode || linkSource) {
                             e.preventDefault();
-                            if (!linkSource) {
-                              setLinkSource({ cardId: card.id, laneAddress: lane.address });
-                              setLinkNotice(`Selected prerequisite "${card.subject}". Click dependent card.`);
-                              return;
-                            }
-                            if (linkSource.laneAddress !== lane.address) {
-                              setLinkNotice("Dependencies must link cards within the same lane.");
-                              return;
-                            }
-                            if (linkSource.cardId === card.id) {
-                              setLinkSource(null);
-                              setLinkNotice(null);
-                              return;
-                            }
-                            const laneCards = data.cards.get(lane.address) ?? [];
-                            const prereqId = linkSource.cardId;
-                            setLinkSource(null);
-                            toggleCardDependency(session.relay, session.signer, lane, card, prereqId, laneCards)
-                              .then((res) => {
-                                setLinkNotice(res === "added" ? "Dependency linked." : "Dependency unlinked.");
-                                return refresh();
-                              })
-                              .catch((err) => setLinkNotice(err instanceof Error ? err.message : String(err)));
+                            selectLinkCard(lane, card);
                             return;
                           }
                           setModal({ kind: "card", card, lane });
                         }}
                       >
+                        {(linkMode || linkSource) && (
+                          <button
+                            type="button"
+                            className="ghost sm card-link-btn"
+                            disabled={linkBusy}
+                            title={linkSource?.cardId === card.id
+                              ? "Selected as prerequisite — activate to cancel"
+                              : linkSource
+                                ? `Link "${card.subject}" as dependent`
+                                : `Select "${card.subject}" as prerequisite`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectLinkCard(lane, card);
+                            }}
+                          >
+                            Link
+                          </button>
+                        )}
                         <div className="card-title">
                           <span className="muted" title="Position in this column">{index + 1}. </span>
                           {card.subject}

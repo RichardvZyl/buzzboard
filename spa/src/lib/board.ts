@@ -668,7 +668,7 @@ export async function setLanePipelinePins(
 ): Promise<void> {
   const clean = sanitizePipelinePins(pins);
   if (relay.command) {
-    await relay.command("lane.setPipelinePins", { lane: lane.repoId, pins: clean });
+    await relay.command("lane.setPipelinePins", { lane: lane.address, pins: clean });
     return;
   }
   await relay.submit(signer.signEvent(KIND_LABEL, [
@@ -686,7 +686,7 @@ export async function syncLaneFork(
   opts: { demo?: boolean } = {},
 ): Promise<void> {
   if (relay.command) {
-    await relay.command("lane.syncFork", { lane: lane.repoId, strategy });
+    await relay.command("lane.syncFork", { lane: lane.address, strategy });
     return;
   }
   // Demo relays expose no `command` endpoint: allow an explicit demo opt-in so
