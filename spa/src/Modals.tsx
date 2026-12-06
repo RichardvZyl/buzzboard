@@ -556,6 +556,10 @@ export function PipelinePinsModal({ lane, agents, session, close, refresh }: {
 }) {
   const [pins, setPins] = useState<PipelinePins>(() => ({ ...(lane.pipelinePins ?? {}) }));
   const { busy, error, run } = useAction(close, refresh);
+  const canSave = Boolean(session.relay.command) || Boolean(session.demo);
+  const saveDisabledReason = session.demo || canSave
+    ? null
+    : "Saving pipeline pins needs a relay with managed board commands.";
 
   const updateStage = (stage: PipelineStage, agent: string, tier: RoutingTier) => {
     setPins((prev) => {
@@ -610,7 +614,8 @@ export function PipelinePinsModal({ lane, agents, session, close, refresh }: {
         <button type="button" className="ghost" onClick={close}>Cancel</button>
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || !canSave}
+          title={!canSave && saveDisabledReason ? saveDisabledReason : "Save pipeline pins"}
           onClick={() => run(() => setLanePipelinePins(session.relay, session.signer, lane, pins))}
         >
           {busy ? "Saving…" : "Save pipeline pins"}

@@ -89,16 +89,23 @@ export function sanitizePipelinePins(raw: unknown): PipelinePins {
   return out;
 }
 
+function normalizePrivileged(privileged: Set<string>): Set<string> {
+  const out = new Set<string>();
+  for (const pk of privileged) out.add(pk.toLowerCase());
+  return out;
+}
+
 function latestAuthorizedLaneEvent(
   events: SignedEvent[],
   laneAddress: string,
   namespace: string,
   privileged: Set<string>,
 ): SignedEvent | null {
+  const allowed = normalizePrivileged(privileged);
   const ordered = events
     .filter((ev) =>
       ev.kind === KIND_LABEL &&
-      privileged.has(ev.pubkey.toLowerCase()) &&
+      allowed.has(ev.pubkey.toLowerCase()) &&
       ev.tags.some((t) => t[0] === "L" && t[1] === namespace) &&
       ev.tags.some((t) => t[0] === "a" && t[1] === laneAddress),
     )
@@ -122,7 +129,7 @@ export function resolvePipelinePins(
 }
 
 export function deriveForkSyncState(ahead: number, behind: number): ForkSyncState {
-  if (ahead < 0 || behind < 0 || Number.isNaN(ahead) || Number.isNaN(behind)) return "unknown";
+  if (!Number.isFinite(ahead) || !Number.isFinite(behind) || ahead < 0 || behind < 0) return "unknown";
   if (ahead === 0 && behind === 0) return "in-sync";
   if (ahead > 0 && behind === 0) return "ahead";
   if (ahead === 0 && behind > 0) return "behind";
@@ -138,13 +145,17 @@ export function resolveForkStatus(
   if (!ev) return null;
   try {
     const raw = JSON.parse(ev.content || "{}") as Record<string, unknown>;
-    const ahead = typeof raw.ahead === "number" && Number.isFinite(raw.ahead) ? Math.max(0, Math.floor(raw.ahead)) : 0;
-    const behind = typeof raw.behind === "number" && Number.isFinite(raw.behind) ? Math.max(0, Math.floor(raw.behind)) : 0;
-    const rawState = typeof raw.state === "string" ? raw.state : "";
-    const state: ForkSyncState =
-      rawState === "in-sync" || rawState === "ahead" || rawState === "behind" || rawState === "diverged" || rawState === "unknown"
-        ? rawState
-        : deriveForkSyncState(ahead, behind);
+    const rawAhead = typeof raw.ahead === "number" ? raw.ahead : Number.NaN;
+    const rawBehind = typeof raw.behind === "number" ? raw.behind : Number.NaN;
+    const countsValid =
+      Number.isFinite(rawAhead) && Number.isFinite(rawBehind) && rawAhead >= 0 && rawBehind >= 0;
+    const ahead = countsValid ? Math.floor(rawAhead) : 0;
+    const behind = countsValid ? Math.floor(rawBehind) : 0;
+    // State is always derived from ahead/behind so a stale or forged raw.state
+    // can never contradict the counts. Non-finite/negative counts => unknown.
+    const state: ForkSyncState = countsValid
+      ? deriveForkSyncState(ahead, behind)
+      : "unknown";
     return {
       upstreamUrl: typeof raw.upstreamUrl === "string" ? raw.upstreamUrl : undefined,
       upstreamRef: typeof raw.upstreamRef === "string" ? raw.upstreamRef : undefined,

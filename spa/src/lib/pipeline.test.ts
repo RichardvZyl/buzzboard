@@ -69,6 +69,29 @@ describe("fork status", () => {
     expect(deriveForkSyncState(0, 2)).toBe("behind");
     expect(deriveForkSyncState(3, 2)).toBe("diverged");
     expect(deriveForkSyncState(-1, 0)).toBe("unknown");
+    expect(deriveForkSyncState(Number.NaN, 0)).toBe("unknown");
+    expect(deriveForkSyncState(0, Number.POSITIVE_INFINITY)).toBe("unknown");
+  });
+
+  it("accepts mixed-case privileged pubkeys", () => {
+    const priv = new Set([OWNER.toUpperCase(), MAINTAINER.toUpperCase()]);
+    const events: SignedEvent[] = [
+      ev(OWNER, 100, [["L", PIPELINE_PINS_NAMESPACE], ["a", LANE_ADDR]], JSON.stringify({
+        pins: { triage: { agent: "bumble", tier: "fast" } },
+      }), "1".repeat(64)),
+    ];
+    expect(resolvePipelinePins(events, LANE_ADDR, priv)).toEqual({
+      triage: { agent: "bumble", tier: "fast" },
+    });
+    const forkPriv = new Set([OWNER.toUpperCase()]);
+    const forkEvents: SignedEvent[] = [
+      ev(OWNER, 200, [["L", FORK_STATUS_NAMESPACE], ["a", LANE_ADDR]], JSON.stringify({
+        ahead: 1, behind: 0, state: "ahead",
+      })),
+    ];
+    expect(resolveForkStatus(forkEvents, LANE_ADDR, forkPriv)).toMatchObject({
+      ahead: 1, behind: 0, state: "ahead",
+    });
   });
 
   it("resolves latest authorized fork status event", () => {
@@ -93,6 +116,36 @@ describe("fork status", () => {
       exceptionsNote: "Custom ledger guard",
       leg1PrUrl: "https://github.com/acme/payments/pull/99",
     });
+  });
+
+  it("ignores inconsistent raw.state and always derives from ahead/behind", () => {
+    const priv = new Set([OWNER]);
+    const events: SignedEvent[] = [
+      ev(OWNER, 600, [["L", FORK_STATUS_NAMESPACE], ["a", LANE_ADDR]], JSON.stringify({
+        ahead: 3, behind: 2, state: "in-sync",
+      })),
+    ];
+    const status = resolveForkStatus(events, LANE_ADDR, priv);
+    expect(status).toMatchObject({ ahead: 3, behind: 2, state: "diverged" });
+  });
+
+  it("maps non-finite/negative counts to unknown instead of clamping to 0", () => {
+    const priv = new Set([OWNER]);
+    for (const content of [
+      JSON.stringify({ ahead: -1, behind: 0, state: "behind" }),
+      JSON.stringify({ ahead: Number.NaN, behind: 0 }),
+      JSON.stringify({ ahead: "3", behind: 0 }),
+      JSON.stringify({ ahead: Number.POSITIVE_INFINITY, behind: 0 }),
+    ]) {
+      const status = resolveForkStatus(
+        [ev(OWNER, 700, [["L", FORK_STATUS_NAMESPACE], ["a", LANE_ADDR]], content)],
+        LANE_ADDR,
+        priv,
+      );
+      expect(status?.state).toBe("unknown");
+      expect(status?.ahead).toBe(0);
+      expect(status?.behind).toBe(0);
+    }
   });
 });
 
@@ -166,5 +219,44 @@ describe("dependency cycle detection & managed commands", () => {
       ticketId: c2.id,
       dependencies: [c1.id],
     });
+  });
+
+  it("syncLaneFork fails closed without relay.command unless explicit demo", async () => {
+    const signer = { pubkey: OWNER, signEvent: vi.fn() };
+    const lane: Lane = {
+      address: LANE_ADDR,
+      owner: OWNER,
+      repoId: "payments",
+      name: "Payments",
+      description: "",
+      channelId: null,
+      githubUrl: null,
+      syncAgent: null,
+      maintainers: [],
+      tags: [],
+      forkStatus: { ahead: 3, behind: 2, state: "diverged" },
+    };
+
+    const relayNoCommand = { query: vi.fn(), submit: vi.fn(), command: undefined };
+    await expect(
+      syncLaneFork(relayNoCommand as never, signer as never, lane, "auto"),
+    ).rejects.toThrow(/managed board commands/);
+    expect(relayNoCommand.submit).not.toHaveBeenCalled();
+
+    const demoRelay = { query: vi.fn(), submit: vi.fn(), command: undefined };
+    const demoSigner = {
+      pubkey: OWNER,
+      signEvent: vi.fn().mockReturnValue({ id: "0".repeat(64), kind: 1985 }),
+    };
+    await syncLaneFork(demoRelay as never, demoSigner as never, lane, "auto", { demo: true });
+    expect(demoRelay.submit).toHaveBeenCalledTimes(1);
+    // Demo path preserves the projected counts — it must not forge an
+    // ahead:0/behind:0/state:in-sync status that would mask real divergence.
+    const submittedContent = JSON.parse(demoSigner.signEvent.mock.calls[0][2] as string) as {
+      ahead?: number; behind?: number; state?: string;
+    };
+    expect(submittedContent.ahead).toBe(3);
+    expect(submittedContent.behind).toBe(2);
+    expect(submittedContent.state).toBe("diverged");
   });
 });

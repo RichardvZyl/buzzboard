@@ -78,7 +78,27 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
   const [syncingLane, setSyncingLane] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const dragging = useRef<{ cardId: string; lane: string } | null>(null);
-  const laneGridRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const laneGridNodes = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const laneRefCallbacks = useRef(new Map<string, (el: HTMLDivElement | null) => void>());
+  const [, forceLaneGrid] = useState(0);
+  // Stable callback ref per lane: the same function identity is returned for a
+  // given lane address across renders, and the overlay receives a stable
+  // `container` element — so the ResizeObserver only re-subscribes when the
+  // DOM node itself changes instead of on every render.
+  const getLaneGridRef = (address: string): ((el: HTMLDivElement | null) => void) => {
+    let cb = laneRefCallbacks.current.get(address);
+    if (!cb) {
+      cb = (el: HTMLDivElement | null) => {
+        const prev = laneGridNodes.current.get(address) ?? null;
+        if (prev === el) return;
+        if (el) laneGridNodes.current.set(address, el);
+        else laneGridNodes.current.delete(address);
+        forceLaneGrid((n) => n + 1);
+      };
+      laneRefCallbacks.current.set(address, cb);
+    }
+    return cb;
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -315,10 +335,18 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                   <ForkStatusControl
                     fork={lane.forkStatus}
                     syncing={syncingLane === lane.address}
+                    canSync={Boolean(session.relay.command) || Boolean(session.demo)}
+                    syncDisabledReason={
+                      session.demo
+                        ? null
+                        : "Fork sync needs a relay with managed board commands."
+                    }
                     onSync={async () => {
                       setSyncingLane(lane.address);
                       try {
-                        await syncLaneFork(session.relay, session.signer, lane, "auto");
+                        await syncLaneFork(session.relay, session.signer, lane, "auto", {
+                          demo: session.demo,
+                        });
                         await refresh();
                       } catch (err) {
                         alert(String(err));
@@ -358,12 +386,12 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
           <div
             className="columns"
             id={`${boardId}-${lane.address}`}
-            ref={(el) => { laneGridRefs.current.set(lane.address, el); }}
+            ref={getLaneGridRef(lane.address)}
             hidden={collapsedLanes.has(lane.address)}
           >
             {!collapsedLanes.has(lane.address) && (
               <DependencyOverlay
-                containerRef={{ current: laneGridRefs.current.get(lane.address) ?? null }}
+                container={laneGridNodes.current.get(lane.address) ?? null}
                 cards={data.cards.get(lane.address) ?? []}
                 linkSourceId={linkSource?.laneAddress === lane.address ? linkSource.cardId : null}
               />
@@ -540,10 +568,12 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
   );
 }
 
-function ForkStatusControl({ fork, syncing, onSync }: {
+function ForkStatusControl({ fork, syncing, onSync, canSync, syncDisabledReason }: {
   fork: ForkStatus;
   syncing: boolean;
   onSync: () => void;
+  canSync: boolean;
+  syncDisabledReason: string | null;
 }) {
   const label = fork.state === "in-sync"
     ? "In sync"
@@ -567,7 +597,13 @@ function ForkStatusControl({ fork, syncing, onSync }: {
     <div className="fork-control" title={titleParts.join("\n")}>
       <span className={`fork-badge fork-${fork.state}`}>{label}</span>
       {fork.state !== "in-sync" && (
-        <button type="button" className="ghost sm fork-sync-btn" disabled={syncing} onClick={onSync}>
+        <button
+          type="button"
+          className="ghost sm fork-sync-btn"
+          disabled={syncing || !canSync}
+          title={!canSync && syncDisabledReason ? syncDisabledReason : "Sync fork (Leg 1 then Leg 2)"}
+          onClick={onSync}
+        >
           {syncing ? "Syncing…" : "Sync fork"}
         </button>
       )}

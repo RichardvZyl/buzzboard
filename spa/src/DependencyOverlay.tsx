@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type RefObject } from "react";
+import { useId, useLayoutEffect, useState } from "react";
 import type { Card } from "./lib/board";
 
 interface Edge {
@@ -12,19 +12,22 @@ interface Edge {
 }
 
 export function DependencyOverlay({
-  containerRef,
+  container,
   cards,
   linkSourceId,
 }: {
-  containerRef: RefObject<HTMLDivElement | null>;
+  container: HTMLElement | null;
   cards: Card[];
   linkSourceId: string | null;
 }) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const metId = `dep-arrow-met-${uid}`;
+  const unmetId = `dep-arrow-unmet-${uid}`;
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [edges, setEdges] = useState<Edge[]>([]);
 
   useLayoutEffect(() => {
-    const root = containerRef.current;
+    const root = container;
     if (!root) return;
 
     const compute = () => {
@@ -86,7 +89,7 @@ export function DependencyOverlay({
       ro?.disconnect();
       window.removeEventListener("resize", compute);
     };
-  }, [containerRef, cards, linkSourceId]);
+  }, [container, cards, linkSourceId]);
 
   if (!edges.length || size.w === 0 || size.h === 0) return null;
 
@@ -99,10 +102,10 @@ export function DependencyOverlay({
       aria-hidden="true"
     >
       <defs>
-        <marker id="dep-arrow-met" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+        <marker id={metId} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0,0 L7,3.5 L0,7 Z" fill="var(--overlay)" />
         </marker>
-        <marker id="dep-arrow-unmet" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+        <marker id={unmetId} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0,0 L7,3.5 L0,7 Z" fill="var(--yellow)" />
         </marker>
       </defs>
@@ -116,7 +119,7 @@ export function DependencyOverlay({
             d={d}
             fill="none"
             className={`dep-edge${e.unmet ? " unmet" : " met"}${e.highlighted ? " highlighted" : ""}`}
-            markerEnd={e.unmet ? "url(#dep-arrow-unmet)" : "url(#dep-arrow-met)"}
+            markerEnd={e.unmet ? `url(#${unmetId})` : `url(#${metId})`}
           />
         );
       })}

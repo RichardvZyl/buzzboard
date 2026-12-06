@@ -683,22 +683,31 @@ export async function syncLaneFork(
   signer: Signer,
   lane: Lane,
   strategy: "auto" | "pr" = "auto",
+  opts: { demo?: boolean } = {},
 ): Promise<void> {
   if (relay.command) {
     await relay.command("lane.syncFork", { lane: lane.repoId, strategy });
     return;
   }
-  await relay.submit(signer.signEvent(KIND_LABEL, [
-    ["L", FORK_STATUS_NAMESPACE],
-    ["l", "sync-requested", FORK_STATUS_NAMESPACE],
-    ["a", lane.address],
-  ], JSON.stringify({
-    ...(lane.forkStatus ?? {}),
-    ahead: 0,
-    behind: 0,
-    state: "in-sync",
-    checkedAt: Math.floor(Date.now() / 1000),
-  })));
+  // Demo relays expose no `command` endpoint: allow an explicit demo opt-in so
+  // the in-memory simulation can still record a sync request. Everywhere else
+  // fail closed — never forge an ahead:0/behind:0/state:in-sync status event
+  // via relay.submit, which would mask real divergence.
+  if (opts.demo) {
+    await relay.submit(signer.signEvent(KIND_LABEL, [
+      ["L", FORK_STATUS_NAMESPACE],
+      ["l", "sync-requested", FORK_STATUS_NAMESPACE],
+      ["a", lane.address],
+    ], JSON.stringify({
+      ...(lane.forkStatus ?? {}),
+      checkedAt: Math.floor(Date.now() / 1000),
+    })));
+    return;
+  }
+  throw new Error(
+    "Fork sync needs a relay with managed board commands (lane.syncFork). " +
+    "Pass { demo: true } only for the in-memory demo relay.",
+  );
 }
 
 export async function moveCard(
