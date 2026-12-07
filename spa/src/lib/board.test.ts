@@ -409,12 +409,13 @@ describe("rank / dispatch derivation and ordering", () => {
     expect(cards[0].column).toBe("backlog"); // stranger's event never moves the column
   });
 
-  it("orders ranked cards first, then unranked by recency", () => {
-    const mk = (rank: string | null, updatedAt: number) =>
-      ({ rank, updatedAt } as Card);
-    const sorted = [mk(null, 300), mk("m", 1), mk("a", 2), mk(null, 500)].sort(cardOrder);
+  it("orders ranked cards first, then unranked oldest first", () => {
+    const mk = (rank: string | null, createdAt: number, id: string) =>
+      ({ rank, createdAt, updatedAt: 999, id } as Card);
+    const sorted = [mk(null, 300, "c"), mk("m", 1, "b"), mk("a", 2, "a"), mk(null, 100, "d")].sort(cardOrder);
     expect(sorted.map((c) => c.rank)).toEqual(["a", "m", null, null]);
-    expect(sorted[2].updatedAt).toBe(500);
+    expect(sorted[2].createdAt).toBe(100);
+    expect(sorted[3].createdAt).toBe(300);
   });
 });
 

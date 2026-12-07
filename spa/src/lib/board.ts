@@ -492,7 +492,7 @@ export const cardOrder = (a: Card, b: Card) => {
   if (a.rank !== null && b.rank !== null) return a.rank < b.rank ? -1 : 1;
   if (a.rank !== null) return -1;
   if (b.rank !== null) return 1;
-  return b.updatedAt - a.updatedAt;
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
 };
 
 // --- fetching ---

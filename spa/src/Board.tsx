@@ -8,6 +8,7 @@ import {
   type Agent, type BoardData, type Card, type ForkStatus, type Lane,
 } from "./lib/board";
 import { readCollapsedLanes, writeCollapsedLanes } from "./lib/collapsedLanes";
+import { BACKLOG_PAGE_LIMIT, paginateLaneCards } from "./lib/lanePagination";
 import { rankBetween } from "./lib/rank";
 
 import {
@@ -60,6 +61,10 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
   const now = Math.floor(Date.now() / 1000);
   // Presentation only: keep stable lane identities across filtering, refreshes, and reloads.
   const [collapsedLanes, setCollapsedLanes] = useState<Set<string>>(() => readCollapsedLanes());
+  // Per-lane independent Backlog vs non-Backlog pagination and archived-done toggle.
+  const [backlogPages, setBacklogPages] = useState<Record<string, number>>({});
+  const [otherPages, setOtherPages] = useState<Record<string, number>>({});
+  const [showArchivedDone, setShowArchivedDone] = useState<Record<string, boolean>>({});
   const boardId = useId();
   const [showArchive, setShowArchive] = useState(false);
   const [closedView, setClosedView] = useState(() => window.location.hash === "#closed");
@@ -228,16 +233,33 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
     const card = all.find((c) => c.id === drag.cardId);
     if (!card || card.unmetDependencies?.length) { busyRef.current = false; return; }
 
-    // insertion index from pointer position among the target cell's cards
+    // insertion index from pointer position among the visible cards
     const cell = e.currentTarget as HTMLElement;
     const others = [...cell.querySelectorAll<HTMLElement>("[data-card]")]
       .filter((el) => el.dataset.card !== card.id);
-    let index = others.length;
+    let visibleIndex = others.length;
     for (let i = 0; i < others.length; i++) {
       const rect = others[i].getBoundingClientRect();
-      if (e.clientY < rect.top + rect.height / 2) { index = i; break; }
+      if (e.clientY < rect.top + rect.height / 2) { visibleIndex = i; break; }
     }
-    const target = all.filter((c) => c.column === column && !c.unmetDependencies?.length && c.id !== card.id);
+    // Page-relative insert -> global index so page 1+ of Backlog reorders accurately.
+    const targetFull = all.filter((c) => c.column === column && !c.unmetDependencies?.length && c.id !== card.id);
+    let index = visibleIndex;
+    if (column === "backlog") {
+      const pageBase = (backlogPages[lane.address] ?? 0) * BACKLOG_PAGE_LIMIT;
+      const visibleIds = others.map((el) => el.dataset.card);
+      const globalPositions = visibleIds
+        .map((id) => targetFull.findIndex((c) => c.id === id))
+        .filter((pos) => pos >= 0);
+      if (globalPositions.length > 0) {
+        if (visibleIndex <= 0) index = globalPositions[0];
+        else if (visibleIndex >= globalPositions.length) index = globalPositions[globalPositions.length - 1] + 1;
+        else index = globalPositions[visibleIndex];
+      } else {
+        index = Math.min(pageBase + visibleIndex, targetFull.length);
+      }
+    }
+    const target = targetFull;
     const visualBefore = index > 0 ? target[index - 1] ?? null : null;
     const visualAfter = index < target.length ? target[index] ?? null : null;
     // Ranked anchors + unranked prefix (for direct/demo fallback when dropping among unranked cards)
@@ -452,7 +474,17 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                 <span className="muted"> · {group.lanes.length} {group.lanes.length === 1 ? "lane" : "lanes"}</span>
               </h2>
             </div>
-            {!isCollapsed && group.lanes.map((lane: Lane) => (
+            {!isCollapsed && group.lanes.map((lane: Lane) => {
+              const allLaneCards = data.cards.get(lane.address) ?? [];
+              const page = paginateLaneCards(allLaneCards, {
+                backlogPage: backlogPages[lane.address] ?? 0,
+                otherPage: otherPages[lane.address] ?? 0,
+              });
+              const backlogTotal = page.backlogTotal;
+              const backlogVisibleIds = new Set(page.backlogVisible.map((c) => c.id));
+              const otherVisibleIds = new Set(page.otherVisible.map((c) => c.id));
+              const archivedOpen = showArchivedDone[lane.address] ?? false;
+              return (
         <section key={lane.address} className="lane" id={`lane-${lane.repoId}`}
                  data-collapsed={collapsedLanes.has(lane.address)}>
           <div className="lane-head">
@@ -551,6 +583,53 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
               <PlusIcon />Card
             </button>
           </div>
+          <div className="lane-toolbar">
+            {page.archivedDone.length > 0 && (
+              <button
+                type="button"
+                className="pill"
+                aria-expanded={archivedOpen}
+                onClick={() => setShowArchivedDone((prev) => ({ ...prev, [lane.address]: !archivedOpen }))}
+              >
+                Archived done ({page.archivedDone.length})
+              </button>
+            )}
+            {page.otherTotalPages > 1 && (
+              <span className="lane-page-bar">
+                <span className="muted">Lane page {page.otherPage + 1} / {page.otherTotalPages}</span>
+                <button
+                  type="button"
+                  className="ghost sm"
+                  disabled={page.otherPage <= 0}
+                  onClick={() => setOtherPages((prev) => ({ ...prev, [lane.address]: Math.max(0, page.otherPage - 1) }))}
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  className="ghost sm"
+                  disabled={page.otherPage + 1 >= page.otherTotalPages}
+                  onClick={() => setOtherPages((prev) => ({ ...prev, [lane.address]: Math.min(page.otherTotalPages - 1, page.otherPage + 1) }))}
+                >
+                  Next
+                </button>
+              </span>
+            )}
+          </div>
+          {archivedOpen && page.archivedDone.length > 0 && (
+            <div className="archived-done-list">
+              {page.archivedDone.map((card) => (
+                <button
+                  key={card.id}
+                  type="button"
+                  className="archived-done-item"
+                  onClick={() => setModal({ kind: "card", card, lane })}
+                >
+                  {card.subject || card.id.slice(0, 8)}
+                </button>
+              ))}
+            </div>
+          )}
           <div
             className="columns"
             id={`${boardId}-${lane.address}`}
@@ -558,17 +637,42 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
             hidden={collapsedLanes.has(lane.address)}
           >
             {[...COLUMNS.filter((col) => col !== "closed"), "blocked" as const].map((col) => {
-              const cell = (data.cards.get(lane.address) ?? []).filter((card) => {
+              const allCell = (data.cards.get(lane.address) ?? []).filter((card) => {
                 if (card.column === "closed") return false;
                 return card.unmetDependencies?.length ? col === "blocked" : card.column === col;
               });
+              const isBacklog = col === "backlog";
+              const cell = isBacklog
+                ? allCell.filter((card) => backlogVisibleIds.has(card.id))
+                : allCell.filter((card) => otherVisibleIds.has(card.id));
               const cellKey = `${lane.address}:${col}`;
               return (
                 <div key={col} className="column">
                   <div className="column-head">
                     <span><i className={`dot dot-${col}`} />{col === "blocked" ? "Blocked" : COLUMN_LABELS[col]}</span>
-                    <span className="count">{cell.length}</span>
+                    <span className="count">{isBacklog && backlogTotal > 20 ? `${page.backlogVisible.length}/${backlogTotal}` : allCell.length}</span>
                   </div>
+                  {isBacklog && page.backlogTotalPages > 1 && (
+                    <div className="lane-page-bar backlog-pager">
+                      <span className="muted">Page {page.backlogPage + 1} / {page.backlogTotalPages}</span>
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        disabled={page.backlogPage <= 0}
+                        onClick={() => setBacklogPages((prev) => ({ ...prev, [lane.address]: Math.max(0, page.backlogPage - 1) }))}
+                      >
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        disabled={page.backlogPage + 1 >= page.backlogTotalPages}
+                        onClick={() => setBacklogPages((prev) => ({ ...prev, [lane.address]: Math.min(page.backlogTotalPages - 1, page.backlogPage + 1) }))}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
                   <div
                     className={`cell${dropTarget === cellKey ? " drop-over" : ""}`}
                     onDragOver={(e) => {
@@ -697,7 +801,8 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
             })}
           </div>
         </section>
-            ))}
+              );
+            })}
           </section>
         );
       })}
