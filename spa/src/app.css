@@ -335,6 +335,26 @@ button.sm svg { font-size: 0.8rem; }
 .review-pane li { display: flex; flex-wrap: wrap; column-gap: 0.9rem; overflow-wrap: anywhere; }
 .review-pane li + li { margin-top: 0.4rem; }
 
+/* --- lane pagination / archived done --- */
+.lane-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.85rem;
+  padding: 0.35rem 0.9rem 0;
+}
+.lane-page-bar {
+  display: inline-flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;
+}
+.backlog-pager { padding: 0.25rem 0.35rem 0; }
+.archived-done-list {
+  display: flex; flex-wrap: wrap; gap: 0.35rem;
+  padding: 0.35rem 0.9rem 0;
+}
+.archived-done-item {
+  font-size: 0.78rem; padding: 0.2rem 0.6rem; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--well); color: var(--foreground);
+}
+.archived-done-item:hover { border-color: var(--primary); }
+
 /* --- modals --- */
 .overlay {
   position: fixed; inset: 0; background: hsl(232 23% 8% / 0.45);
