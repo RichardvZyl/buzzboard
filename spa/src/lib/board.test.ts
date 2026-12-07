@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
-  assignCard, attachChannel, boardCanvasBlock, cardOrder, createCard, createLane,
-  fetchBoard, githubSlug, mergeBoardBlock, moveCard, type Card, type Lane,
+  assignCard, attachChannel, boardCanvasBlock, canAddDependencyAcrossBoard, cardOrder,
+  createCard, createLane, depBezierPath, fetchBoard, findSnapHandle, githubSlug, isHex64,
+  isSafeLinkedUrl, mergeBoardBlock, moveCard, resolveHandleDependency, resolvePrLink,
+  searchDependencyCandidates, setLaneProject, deriveLaneProject, shortId, splitLinkedText, unknownPubkeyLabel,
+  urlAtCaretPosition, type Card, type Lane,
 } from "./board.ts";
+import { groupLanesByProject, resolveLaneProject, sanitizeProjectName } from "./overlays.ts";
+import { PROJECT_NAMESPACE } from "./kinds.ts";
 import { parsePrivateKey, Signer, type SignedEvent } from "./nostr.ts";
 
 // --- fixtures ---
@@ -586,5 +591,244 @@ describe("actions", () => {
       ["d", "widgets"], ["name", "Widgets"], ["maintainers", MAINT],
       ["relays", "wss://example.invalid"], ["buzz-channel", CHANNEL],
     ]);
+  });
+});
+
+describe("ux linking helpers", () => {
+  it("splitLinkedText only links http/https/buzz schemes", () => {
+    const parts = splitLinkedText("see https://example.com/a and buzz:ticket/1 not javascript:alert(1) ftp://x.test");
+    expect(parts.filter((p) => p.url)).toEqual([
+      { text: "https://example.com/a", url: "https://example.com/a" },
+      { text: "buzz:ticket/1", url: "buzz:ticket/1" },
+    ]);
+    expect(isSafeLinkedUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeLinkedUrl("https://example.com")).toBe(true);
+  });
+
+  it("unknownPubkeyLabel uses 8 hex chars", () => {
+    expect(unknownPubkeyLabel("a".repeat(64))).toBe(`Unknown (${"a".repeat(8)})`);
+    expect(shortId("b".repeat(64))).toBe("b".repeat(8));
+    expect(isHex64("c".repeat(64))).toBe(true);
+    expect(isHex64("xyz")).toBe(false);
+  });
+
+  it("urlAtCaretPosition finds the token under the caret", () => {
+    const value = "see https://example.com/pr/21 now";
+    const caret = value.indexOf("example") + 3;
+    expect(urlAtCaretPosition(value, caret)).toBe("https://example.com/pr/21");
+    expect(urlAtCaretPosition("no link here", 3)).toBeNull();
+  });
+
+  it("resolvePrLink builds RichardvZyl pull URLs and enforces the owner", () => {
+    const lanePr = { githubUrl: "https://github.com/RichardvZyl/widgets", repoId: "widgets" };
+    expect(resolvePrLink("21", lanePr)).toEqual({
+      url: "https://github.com/RichardvZyl/widgets/pull/21",
+      label: "PR #21",
+    });
+    expect(resolvePrLink("#7", lanePr)).toEqual({
+      url: "https://github.com/RichardvZyl/widgets/pull/7",
+      label: "PR #7",
+    });
+    expect(resolvePrLink("https://example.com/x", lanePr)).toEqual({
+      url: "https://example.com/x",
+      label: "",
+    });
+    const foreign = resolvePrLink("21", { githubUrl: "https://github.com/acme/widgets", repoId: "widgets" });
+    expect(foreign).toHaveProperty("error");
+    expect(String((foreign as { error: string }).error)).toContain("RichardvZyl");
+    const repoIdLane = resolvePrLink("21", { githubUrl: null, repoId: "widgets" });
+    expect(repoIdLane).toEqual({
+      url: "https://github.com/RichardvZyl/widgets/pull/21",
+      label: "PR #21",
+    });
+  });
+
+  it("searchDependencyCandidates matches id and title case-insensitively", () => {
+    const idA = "a".repeat(64);
+    const idB = "b".repeat(64);
+    const candidates = [
+      { id: idA, title: "Fix Login", laneName: "Widgets" },
+      { id: idB, title: "Refactor billing", laneName: "Payments" },
+    ];
+    expect(searchDependencyCandidates(candidates, "")).toHaveLength(2);
+    expect(searchDependencyCandidates(candidates, idA.slice(0, 8))).toEqual([candidates[0]]);
+    expect(searchDependencyCandidates(candidates, "fix login")).toEqual([candidates[0]]);
+    expect(searchDependencyCandidates(candidates, "BILLING")).toEqual([candidates[1]]);
+  });
+});
+
+describe("drag-to-connect dependency handles", () => {
+  const idA = "a".repeat(64);
+  const idB = "b".repeat(64);
+  const idC = "c".repeat(64);
+
+  it("resolves right-to-left as target depends on source (cross-lane)", () => {
+    const res = resolveHandleDependency({
+      sourceId: idA, sourceSide: "right", targetId: idB, targetSide: "left",
+    });
+    expect(res).toEqual({ ok: true, link: { dependentId: idB, prerequisiteId: idA } });
+  });
+
+  it("resolves left-to-right as source depends on target", () => {
+    const res = resolveHandleDependency({
+      sourceId: idA, sourceSide: "left", targetId: idB, targetSide: "right",
+    });
+    expect(res).toEqual({ ok: true, link: { dependentId: idA, prerequisiteId: idB } });
+  });
+
+  it("rejects same-side and self connections", () => {
+    expect(resolveHandleDependency({
+      sourceId: idA, sourceSide: "right", targetId: idB, targetSide: "right",
+    }).ok).toBe(false);
+    expect(resolveHandleDependency({
+      sourceId: idA, sourceSide: "left", targetId: idB, targetSide: "left",
+    }).ok).toBe(false);
+    const self = resolveHandleDependency({
+      sourceId: idA, sourceSide: "right", targetId: idA, targetSide: "left",
+    });
+    expect(self.ok).toBe(false);
+  });
+
+  it("snaps only to opposite-side handles on other cards within 40px", () => {
+    const handles = [
+      { cardId: idA, side: "right" as const, x: 0, y: 50 },
+      { cardId: idB, side: "left" as const, x: 100, y: 50 },
+      { cardId: idB, side: "right" as const, x: 200, y: 50 },
+    ];
+    const nearLeft = findSnapHandle({ x: 108, y: 52 },
+      handles, { cardId: idA, side: "right" });
+    expect(nearLeft?.cardId).toBe(idB);
+    expect(nearLeft?.side).toBe("left");
+    const sameSideOnly = findSnapHandle({ x: 199, y: 50 },
+      handles, { cardId: idA, side: "right" });
+    expect(sameSideOnly).toBeNull();
+    const far = findSnapHandle({ x: 0, y: 0 }, handles, { cardId: idA, side: "right" });
+    expect(far).toBeNull();
+    const ownCard = findSnapHandle({ x: 0, y: 50 },
+      handles, { cardId: idA, side: "left" });
+    expect(ownCard).toBeNull();
+  });
+
+  it("builds a cubic Bezier string path", () => {
+    expect(depBezierPath(0, 0, 100, 0)).toBe("M 0 0 C 45 0, 55 0, 100 0");
+  });
+
+  it("validates full-board links and detects cross-lane cycles", () => {
+    const board = [
+      { id: idA, dependencies: [] },
+      { id: idB, dependencies: [idA] },
+      { id: idC, dependencies: [idB] },
+    ];
+    expect(canAddDependencyAcrossBoard(idC, idA, board)).toEqual({ ok: true });
+    const cycle = canAddDependencyAcrossBoard(idA, idC, board);
+    expect(cycle.ok).toBe(false);
+    expect(canAddDependencyAcrossBoard(idA, idA, board).ok).toBe(false);
+    expect(canAddDependencyAcrossBoard(idB, idA, board).ok).toBe(false);
+  });
+});
+
+describe("project grouping overlay (buzz-board-project)", () => {
+  const projectEvent = (pubkey: string, created_at: number, lane: string, name: string) =>
+    ev(1985, pubkey, created_at, [
+      ["L", PROJECT_NAMESPACE],
+      ["l", "project", PROJECT_NAMESPACE],
+      ["a", lane],
+      ["project", name],
+    ], name);
+
+  const laneOf = (repoId: string, project?: string | null, tags: string[][] = []): Lane => ({
+    address: `30617:${OWNER}:${repoId}`,
+    owner: OWNER,
+    repoId,
+    name: repoId,
+    description: "",
+    channelId: null,
+    githubUrl: null,
+    syncAgent: null,
+    maintainers: [],
+    tags,
+    ...(project === undefined ? {} : { project }),
+  });
+
+  it("sanitizes project names (trims, collapses, rejects overlong)", () => {
+    expect(sanitizeProjectName("  Buzz  Board ")).toBe("Buzz Board");
+    expect(sanitizeProjectName("   ")).toBe("");
+    expect(sanitizeProjectName(null)).toBe("");
+    expect(() => sanitizeProjectName("x".repeat(81))).toThrow();
+  });
+
+  it("resolves the latest authorized project overlay and ignores strangers", () => {
+    const laneAddr = `30617:${OWNER}:widgets`;
+    const events = [
+      projectEvent(OWNER, 10, laneAddr, "Apollo"),
+      projectEvent(STRANGER, 20, laneAddr, "Hijacked"),
+      projectEvent(OWNER, 30, laneAddr, "Zephyr"),
+    ];
+    expect(resolveLaneProject(events, laneAddr, new Set([OWNER]))).toBe("Zephyr");
+    expect(resolveLaneProject(events, laneAddr, new Set([STRANGER]))).toBe("Hijacked");
+  });
+
+  it("treats an empty project overlay as removal", () => {
+    const laneAddr = `30617:${OWNER}:widgets`;
+    const events = [
+      projectEvent(OWNER, 10, laneAddr, "Apollo"),
+      projectEvent(OWNER, 20, laneAddr, "   "),
+    ];
+    expect(resolveLaneProject(events, laneAddr, new Set([OWNER]))).toBe("");
+  });
+
+  it("derives project from overlay first, then lane metadata", () => {
+    const laneAddr = `30617:${OWNER}:widgets`;
+    const lane = laneOf("widgets", undefined, [["project", "Meta boards"]]);
+    expect(deriveLaneProject([], lane)).toBe("Meta boards");
+    expect(deriveLaneProject(
+      [projectEvent(OWNER, 10, laneAddr, "Overlay wins")], lane,
+    )).toBe("Overlay wins");
+    expect(deriveLaneProject(
+      [projectEvent(OWNER, 10, laneAddr, "   ")], lane,
+    )).toBe("Meta boards");
+  });
+
+  it("groups lanes by project with Ungrouped last", () => {
+    const groups = groupLanesByProject([
+      laneOf("c", null),
+      laneOf("a", "Zephyr"),
+      laneOf("b", "apollo"),
+      laneOf("d", "Apollo"),
+    ]);
+    expect(groups.map((g) => g.project)).toEqual(["apollo", "Zephyr", null]);
+    expect(groups[0].lanes.map((l) => l.repoId)).toEqual(["b", "d"]);
+    expect(groups[2].lanes.map((l) => l.repoId)).toEqual(["c"]);
+  });
+
+  it("prefers relay.command lane.setProject and falls back to an overlay note", async () => {
+    const lane = laneOf("widgets");
+    const commanded: { operation: string; input: Record<string, unknown> }[] = [];
+    const relayWithCommand = { command: async (operation: string, input: Record<string, unknown>) => {
+      commanded.push({ operation, input });
+    } } as never;
+    const viaCommand = await setLaneProject(relayWithCommand, signer, lane, "  Apollo  ");
+    expect(viaCommand).toBe("Apollo");
+    expect(commanded).toEqual([
+      { operation: "lane.setProject", input: { lane: lane.address, project: "Apollo" } },
+    ]);
+
+    const relayFallback = new StubRelay([]);
+    const viaFallback = await setLaneProject(relayFallback as never, signer, lane, "Zephyr");
+    expect(viaFallback).toBe("Zephyr");
+    expect(relayFallback.submitted).toHaveLength(1);
+    expect(relayFallback.submitted[0].kind).toBe(1985);
+    expect(relayFallback.submitted[0].tags).toContainEqual(["L", PROJECT_NAMESPACE]);
+    expect(relayFallback.submitted[0].tags).toContainEqual(["a", lane.address]);
+    expect(relayFallback.submitted[0].tags).toContainEqual(["project", "Zephyr"]);
+  });
+
+  it("projects lanes during fetchBoard from overlay events", async () => {
+    const laneAddr = `30617:${OWNER}:widgets`;
+    const { data } = await boardWith([
+      laneEvent([["web", "https://github.com/example/widgets"]]),
+      projectEvent(OWNER, 20, laneAddr, "Apollo"),
+    ]);
+    expect(data.lanes.find((l) => l.address === laneAddr)?.project).toBe("Apollo");
   });
 });

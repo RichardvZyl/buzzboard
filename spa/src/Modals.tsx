@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { COLUMNS, COLUMN_LABELS, type Column } from "./lib/kinds";
 import {
   addBoardLinkToCanvas, assignCard, attachChannel, branchUrl, createCard, createLane, deleteLane,
   fetchMyChannels, fetchTicketComments, postTicketComment, githubSlug, laneBoardUrl, moveCard,
-  saveCardBranch, saveCardDependencies, saveCardLinks, saveCardNotifications,
+  isHex64, isSafeLinkedUrl, resolvePrLink, saveCardBranch, saveCardDependencies, saveCardLinks,
+  saveCardNotifications, searchDependencyCandidates, shortId, splitLinkedText,
+  unknownPubkeyLabel, urlAtCaretPosition,
   setLanePipelinePins,
   PIPELINE_STAGES, PIPELINE_STAGE_LABELS, ROUTING_TIERS, ROUTING_TIER_LABELS,
   type Agent, type Card, type CardLink, type Lane, type PipelinePins, type PipelineStage, type RoutingTier,
@@ -22,6 +24,53 @@ function Overlay({ children, close, wide = false }: { children: React.ReactNode;
     </div>
   );
 }
+
+/** Open a URL in a new tab. Only allowlisted schemes are opened. */
+function openUrlInNewTab(url: string): void {
+  if (!isSafeLinkedUrl(url)) return;
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+/**
+ * Shared handler for editable fields: Ctrl+Enter opens the URL under the
+ * caret, otherwise it submits via `onSubmit`. Ctrl+Click opens the URL too.
+ */
+function urlFieldKeyDown(
+  event: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+  onSubmit: () => void,
+): void {
+  if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+  if (event.key !== "Enter") return;
+  const target = event.currentTarget;
+  const url = typeof target.selectionStart === "number"
+    ? urlAtCaretPosition(target.value, target.selectionStart)
+    : null;
+  event.preventDefault();
+  if (url) openUrlInNewTab(url);
+  else onSubmit();
+}
+
+function openUrlAtClick(event: React.MouseEvent<HTMLInputElement | HTMLTextAreaElement>): void {
+  if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+  const target = event.currentTarget;
+  const caret = typeof target.selectionStart === "number" ? target.selectionStart : null;
+  if (caret === null) return;
+  const url = urlAtCaretPosition(target.value, caret);
+  if (url) {
+    event.preventDefault();
+    openUrlInNewTab(url);
+  }
+}
+
+/** Render prose with allowlisted URLs as clickable links. */
+export function renderLinkedText(text: string): React.ReactNode {
+  return splitLinkedText(text).map((part, i) => part.url ? (
+    <a key={i} href={part.url} target="_blank" rel="noopener noreferrer">{part.text}</a>
+  ) : (
+    <span key={i}>{part.text}</span>
+  ));
+}
+
 
 function useAction(close: () => void, refresh: () => Promise<void>) {
   const [busy, setBusy] = useState(false);
@@ -161,14 +210,25 @@ function TicketComments({ card, session, nameOf }: Pick<Parameters<typeof CardMo
         {comments.map((comment) => (
           <article key={comment.id}>
             <strong>{nameOf(comment.pubkey)}</strong>
-            <pre className="body">{comment.content}</pre>
+            <pre className="body">{renderLinkedText(comment.content)}</pre>
           </article>
         ))}
         {!comments.length && !error && <p className="muted">No comments yet.</p>}
       </div>
       <form onSubmit={(event) => { event.preventDefault(); void post(); }}>
         <label>New comment
-          <textarea value={draft} onChange={(event) => setDraft(event.target.value)} disabled={busy} />
+          <textarea value={draft} onChange={(event) => setDraft(event.target.value)} disabled={busy}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return;
+              if (event.ctrlKey || event.metaKey) {
+                urlFieldKeyDown(event, () => { void post(); });
+                return;
+              }
+              if (event.shiftKey || event.altKey || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              void post();
+            }}
+            onClick={openUrlAtClick} />
         </label>
         <button disabled={busy || !draft.trim()}>Post comment</button>
       </form>
@@ -201,15 +261,16 @@ function ReviewPane({ card }: { card: Card }) {
       ) : <p className="muted">No pull request linked. Include its GitHub URL in the review update.</p>}
       <h4>Review update</h4>
       {report
-        ? <pre className="body">{report}</pre>
+        ? <pre className="body">{renderLinkedText(report)}</pre>
         : <p className="muted">No verification notes were included in the review update.</p>}
     </section>
   );
 }
 
-export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, onSpinOff, close, refresh }: {
+export function CardModal({ card, lane, session, agents, boardCards, nameOf, onDemoThread, onSpinOff, close, refresh }: {
   card: Card; lane: Lane; session: Session;
   agents: (Agent & { inChannel: boolean })[];
+  boardCards?: { card: Card; lane: Lane }[];
   nameOf: (pk: string | null | undefined) => string;
   onDemoThread?: (card: Card) => void;
   onSpinOff: () => void;
@@ -218,11 +279,17 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
   const [column, setColumn] = useState<Column>(card.column);
   const [purposeTitle, setPurposeTitle] = useState(card.subject);
   const [purposeBody, setPurposeBody] = useState(card.body);
-  const [dependencies, setDependencies] = useState((card.dependencies ?? []).join(", "));
+  const [depIds, setDepIds] = useState<string[]>(() => [...(card.dependencies ?? [])]);
+  const [depQuery, setDepQuery] = useState("");
+  const [depRaw, setDepRaw] = useState("");
+  const [copiedId, setCopiedId] = useState(false);
   const [branch, setBranch] = useState(card.branch ?? "");
   const [links, setLinks] = useState<CardLink[]>(() => [...(card.links ?? [])]);
   const [newLinkLabel, setNewLinkLabel] = useState("");
   const [newLinkUrl, setNewLinkUrl] = useState("");
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const { busy, error, run } = useAction(close, refresh);
+  const canDispatch = Boolean(lane.channelId);
   const canEditDependencies = [card.author, lane.owner, ...(lane.maintainers ?? [])].includes(session.signer.pubkey);
   const canSaveManaged = Boolean(session.relay.command || session.demo);
   const previewBranchUrl = branchUrl(lane.githubUrl, branch.trim() || null);
@@ -232,8 +299,59 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
   const [notifySubs, setNotifySubs] = useState<NotifySubscription[]>(card.notifications);
   const [notifySlug, setNotifySlug] = useState<string>(NOTIFY_AGENT_SLUGS[0]);
   const [notifyEvents, setNotifyEvents] = useState<Set<NotifyEvent>>(new Set());
-  const { busy, error, run } = useAction(close, refresh);
-  const canDispatch = Boolean(lane.channelId);
+  const depCandidates = useMemo(() => {
+    const all = (boardCards ?? []).filter((entry) => entry.card.id !== card.id);
+    return all.map((entry) => ({
+      id: entry.card.id,
+      title: entry.card.subject,
+      laneName: entry.lane.name,
+    }));
+  }, [boardCards, card.id]);
+
+  const depMatches = useMemo(
+    () => searchDependencyCandidates(depCandidates, depQuery).filter((c) => !depIds.includes(c.id)).slice(0, 8),
+    [depCandidates, depQuery, depIds],
+  );
+
+  const depById = useMemo(() => {
+    const map = new Map(depCandidates.map((c) => [c.id.toLowerCase(), c]));
+    for (const id of depIds) {
+      if (!map.has(id.toLowerCase())) map.set(id.toLowerCase(), { id, title: id, laneName: "" });
+    }
+    return map;
+  }, [depCandidates, depIds]);
+
+  const addDepId = (id: string) => {
+    const clean = id.trim().toLowerCase();
+    if (!isHex64(clean) || clean === card.id || depIds.includes(clean)) return;
+    setDepIds((prev) => [...prev, clean]);
+  };
+
+  const commitDepIds = (next: string[]) => {
+    setDepIds(next);
+    void run(() => saveCardDependencies(session.relay, session.signer, lane, card, next.join(", ")));
+  };
+
+  const addLink = () => {
+    setLinkError(null);
+    const resolution = resolvePrLink(newLinkUrl, lane);
+    if ("error" in resolution) {
+      setLinkError(resolution.error);
+      return;
+    }
+    const url = resolution.url.trim();
+    if (!url) return;
+    if (!isSafeLinkedUrl(url)) {
+      setLinkError("Only http:, https:, and buzz: links can be attached.");
+      return;
+    }
+    const label = ((newLinkLabel.trim() || resolution.label || url).slice(0, 80));
+    const next = [...links.filter((l) => l.url !== url), { label, url }];
+    setLinks(next);
+    setNewLinkLabel("");
+    setNewLinkUrl("");
+    void run(async () => { await saveCardLinks(session.relay, session.signer, lane, card, next, { demo: session.demo }); });
+  };
 
   const editNotifyAgent = (slug: string) => {
     setNotifySlug(slug);
@@ -256,7 +374,23 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
         <h2>{card.subject}</h2>
         <button className="icon-btn" onClick={close} title="Close"><XIcon /></button>
       </div>
-      <p className="muted mono">{card.id.slice(0, 16)}… · {lane.name} · by {nameOf(card.author)}</p>
+      <p className="muted mono">
+        <code style={{ userSelect: "text" }}>{card.id}</code> · {lane.name} · by {nameOf(card.author)}
+        {" "}
+        <button
+          type="button"
+          className="ghost sm"
+          disabled={busy}
+          onClick={() => {
+            void navigator.clipboard?.writeText(card.id).then(
+              () => { setCopiedId(true); window.setTimeout(() => setCopiedId(false), 1500); },
+              () => { setCopiedId(false); },
+            );
+          }}
+        >
+          {copiedId ? "Copied" : "Copy ID"}
+        </button>
+      </p>
 
       {card.blocked && (
         <div className="notice">
@@ -275,7 +409,7 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
         <section className="ticket-details" aria-labelledby="ticket-description-heading">
           <h3 id="ticket-description-heading">Description</h3>
           <div className="ticket-scroll" tabIndex={0} role="region" aria-labelledby="ticket-description-heading">
-            {card.body ? <pre className="body">{card.body}</pre> : <p className="muted">No description.</p>}
+            {card.body ? <pre className="body">{renderLinkedText(card.body)}</pre> : <p className="muted">No description.</p>}
             {card.column === "in_review" && <ReviewPane card={card} />}
           </div>
         </section>
@@ -297,8 +431,12 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
               ticketId: card.id, title: purposeTitle.trim(), body: purposeBody,
             }));
           }}>
-            <label>Title <input required value={purposeTitle} onChange={(event) => setPurposeTitle(event.target.value)} /></label>
-            <label>Context <textarea value={purposeBody} onChange={(event) => setPurposeBody(event.target.value)} /></label>
+            <label>Title <input required value={purposeTitle} onChange={(event) => setPurposeTitle(event.target.value)}
+              onKeyDown={(e) => urlFieldKeyDown(e, () => {})} onClick={openUrlAtClick} /></label>
+            <label>Context <textarea value={purposeBody} onChange={(event) => setPurposeBody(event.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") urlFieldKeyDown(e, () => {});
+              }} onClick={openUrlAtClick} /></label>
             <button disabled={busy || !purposeTitle.trim()}>Save ticket</button>
           </form>
         </details>
@@ -324,17 +462,84 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
       </div>
 
       {Boolean(card.unmetDependencies?.length) && <p className="notice">{card.unverifiedDependencies?.length ? "Blocked because dependency completion could not be verified." : "Blocked by unfinished ticket dependencies."}</p>}
-      {(canEditDependencies || Boolean(card.dependencies?.length)) && (
-        <div className="row">
-          <label>Depends on
-            <input value={dependencies} onChange={(event) => setDependencies(event.target.value)}
-              placeholder="Ticket IDs, comma-separated" disabled={!canEditDependencies || busy} />
-          </label>
-          {canEditDependencies && <button type="button" disabled={busy}
-            onClick={() => run(() => saveCardDependencies(session.relay, session.signer, lane, card, dependencies))}>
-            Save dependencies
-          </button>}
-        </div>
+      {(canEditDependencies || depIds.length > 0) && (
+        <fieldset>
+          <legend>Depends on</legend>
+          {depIds.length > 0 ? (
+            <div className="dep-chips">
+              {depIds.map((id) => {
+                const meta = depById.get(id.toLowerCase());
+                const title = meta && meta.title !== id ? meta.title : shortId(id);
+                const laneName = meta?.laneName ? ` · ${meta.laneName}` : "";
+                return (
+                  <span key={id} className="badge dep-chip" title={id}>
+                    {title}{laneName} · {shortId(id)}
+                    {canEditDependencies && (
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        aria-label={`Remove dependency ${shortId(id)}`}
+                        disabled={busy}
+                        onClick={() => commitDepIds(depIds.filter((d) => d !== id))}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="muted">No dependencies.</p>
+          )}
+          {canEditDependencies && (
+            <>
+              <input
+                aria-label="Search tickets"
+                placeholder="Search tickets by title or ID"
+                value={depQuery}
+                onChange={(event) => setDepQuery(event.target.value)}
+                disabled={busy}
+              />
+              {depQuery.trim() && depMatches.length > 0 && (
+                <ul className="dep-picker">
+                  {depMatches.map((c) => (
+                    <li key={c.id}>
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        disabled={busy}
+                        onClick={() => { addDepId(c.id); setDepQuery(""); }}
+                      >
+                        {c.laneName ? `${c.laneName} · ` : ""}{c.title} · {shortId(c.id)}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="row">
+                <label>Paste raw 64-char hex ID
+                  <input
+                    value={depRaw}
+                    onChange={(event) => setDepRaw(event.target.value)}
+                    placeholder="64-char hex ticket ID"
+                    disabled={busy}
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={busy || !isHex64(depRaw.trim().toLowerCase())}
+                  onClick={() => { addDepId(depRaw); setDepRaw(""); }}
+                >
+                  Add ID
+                </button>
+                <button type="button" disabled={busy} onClick={() => commitDepIds(depIds)}>
+                  Save dependencies
+                </button>
+              </div>
+            </>
+          )}
+        </fieldset>
       )}
       <div className="row">
         <label>
@@ -342,6 +547,8 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
           <input
             value={branch}
             onChange={(e) => setBranch(e.target.value)}
+            onKeyDown={(e) => urlFieldKeyDown(e, () => {})}
+            onClick={openUrlAtClick}
             placeholder="e.g. feat/my-change"
             disabled={busy || !canSaveManaged}
           />
@@ -388,38 +595,37 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
           <p className="muted">No links attached yet.</p>
         )}
         {canSaveManaged && (
-          <div className="link-add-row">
-            <input
-              aria-label="Link label"
-              placeholder="Label (e.g. PR #21)"
-              value={newLinkLabel}
-              onChange={(e) => setNewLinkLabel(e.target.value)}
-              disabled={busy}
-            />
-            <input
-              aria-label="Link URL"
-              placeholder="https://... or buzz://..."
-              value={newLinkUrl}
-              onChange={(e) => setNewLinkUrl(e.target.value)}
-              disabled={busy}
-            />
-            <button
-              type="button"
-              className="ghost sm"
-              disabled={busy || !newLinkUrl.trim()}
-              onClick={() => {
-                const url = newLinkUrl.trim();
-                const label = (newLinkLabel.trim() || url).slice(0, 80);
-                const next = [...links.filter((l) => l.url !== url), { label, url }];
-                setLinks(next);
-                setNewLinkLabel("");
-                setNewLinkUrl("");
-                void run(async () => { await saveCardLinks(session.relay, session.signer, lane, card, next, { demo: session.demo }); });
-              }}
-            >
-              Add link
-            </button>
-          </div>
+          <>
+            <div className="link-add-row">
+              <input
+                aria-label="Link label"
+                placeholder="Label (e.g. PR #21)"
+                value={newLinkLabel}
+                onChange={(e) => setNewLinkLabel(e.target.value)}
+                onKeyDown={(e) => urlFieldKeyDown(e, addLink)}
+                onClick={openUrlAtClick}
+                disabled={busy}
+              />
+              <input
+                aria-label="Link URL"
+                placeholder="https://... or PR number like 21"
+                value={newLinkUrl}
+                onChange={(e) => { setNewLinkUrl(e.target.value); setLinkError(null); }}
+                onKeyDown={(e) => urlFieldKeyDown(e, addLink)}
+                onClick={openUrlAtClick}
+                disabled={busy}
+              />
+              <button
+                type="button"
+                className="ghost sm"
+                disabled={busy || !newLinkUrl.trim()}
+                onClick={addLink}
+              >
+                Add link
+              </button>
+            </div>
+            {linkError && <p role="alert" className="error">{linkError}</p>}
+          </>
         )}
       </fieldset>
       {!card.blocked && (
@@ -439,7 +645,7 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
             <option value="">— unassigned —</option>
             {agents.map((a) => (
               <option key={a.pubkey} value={a.pubkey}>
-                {a.name} · {a.pubkey.slice(0, 8)}{a.inChannel ? "" : "  ⚠ not in lane channel"}
+                {a.name} · {shortId(a.pubkey)}{a.inChannel ? "" : "  ⚠ not in lane channel"}
               </option>
             ))}
           </select>
@@ -447,7 +653,7 @@ export function CardModal({ card, lane, session, agents, nameOf, onDemoThread, o
         <button disabled={busy}
                 onClick={() => run(() => assignCard(session.relay, session.signer, lane, card,
                   assignee, nameOf(assignee), dispatch && canDispatch,
-                  nameOf(session.signer.pubkey) || session.signer.pubkey.slice(0, 8)))}>
+                  nameOf(session.signer.pubkey) || unknownPubkeyLabel(session.signer.pubkey)))}>
           Assign
         </button>
       </div>
@@ -578,7 +784,7 @@ export function NewLaneModal({ session, agents, close, refresh }: {
                 <select value={syncAgent} onChange={(e) => setSyncAgent(e.target.value)}>
                   <option value="">— pick the sync agent —</option>
                   {agents.map((a) => (
-                    <option key={a.pubkey} value={a.pubkey}>{a.name} · {a.pubkey.slice(0, 8)}</option>
+                    <option key={a.pubkey} value={a.pubkey}>{a.name} · {shortId(a.pubkey)}</option>
                   ))}
                 </select>
                 <p className="muted">

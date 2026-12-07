@@ -30,11 +30,14 @@ import {
 } from "./notify.ts";
 import {
   KIND_LABEL,
+  PROJECT_NAMESPACE,
   isArchiveLane,
   laneAddressBySlug,
   mergeLabels,
   privilegedPubkeys,
+  resolveLaneProject,
   resolvePlacementSlug,
+  sanitizeProjectName,
 } from "./overlays.ts";
 import {
   BRANCH_NAMESPACE,
@@ -55,6 +58,8 @@ import {
 } from "./pipeline.ts";
 
 export * from "./pipeline.ts";
+export { groupLanesByProject } from "./overlays.ts";
+export type { LaneProjectGroup } from "./overlays.ts";
 
 export interface Lane {
   address: string;
@@ -71,6 +76,8 @@ export interface Lane {
   tags: string[][];
   /** archive / hidden-by-default board (slug archive, or buzz-archive / hidden tags) */
   hidden?: boolean;
+  /** Project section grouping (buzz-board-project kind 1985 overlay or lane metadata) */
+  project?: string | null;
   /** per-repo pipeline stage pins ({ agent, tier } only; never model/provider) */
   pipelinePins?: PipelinePins;
   /** fork divergence status projected from buzz-board-fork-status */
@@ -80,6 +87,124 @@ export interface Lane {
 /** "https://github.com/owner/repo[...]" -> "owner/repo" */
 export const githubSlug = (url: string): string | null =>
   url.match(/github\.com\/([^/\s]+\/[^/\s#?]+)/)?.[1]?.replace(/\.git$/, "") ?? null;
+
+/** Owner all PR auto-links are scoped to. */
+export const PR_LINK_OWNER = "RichardvZyl";
+
+/** Schemes allowed to render as clickable links. */
+const SAFE_LINK_SCHEMES = new Set(["http:", "https:", "buzz:"]);
+
+const TRAILING_PUNCT = /[.,;:!?)\]]+$/;
+
+/** True when the URL uses an allowlisted scheme (http, https, buzz). */
+export function isSafeLinkedUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return SAFE_LINK_SCHEMES.has(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+export interface LinkedPart {
+  text: string;
+  url: string | null;
+}
+
+const LINK_PATTERN = /(https?:\/\/[^\s<>"')\]]+|buzz:[^\s<>"')\]]+)/g;
+
+/** Split prose into plain/link parts. Only allowlisted schemes become links. */
+export function splitLinkedText(input: string): LinkedPart[] {
+  const parts: LinkedPart[] = [];
+  if (!input) return parts;
+  let last = 0;
+  for (const match of input.matchAll(LINK_PATTERN)) {
+    const raw = match[0];
+    const index = match.index ?? 0;
+    const cleaned = raw.replace(TRAILING_PUNCT, "");
+    if (!cleaned || !isSafeLinkedUrl(cleaned)) continue;
+    if (index > last) parts.push({ text: input.slice(last, index), url: null });
+    parts.push({ text: cleaned, url: cleaned });
+    last = index + cleaned.length;
+  }
+  if (last < input.length) parts.push({ text: input.slice(last), url: null });
+  return parts.filter((p) => p.text.length > 0);
+}
+
+/** First 8 hex chars of an id/pubkey for compact display. */
+export const shortId = (id: string): string => id.slice(0, 8);
+
+/** Label for an unresolved raw-hex pubkey. */
+export const unknownPubkeyLabel = (pk: string): string => `Unknown (${pk.slice(0, 8)})`;
+
+/** True for a 64-char lowercase hex id (ticket or pubkey). */
+export const isHex64 = (value: string): boolean => /^[a-f0-9]{64}$/.test(value);
+
+/** URL token under a caret offset inside an input/textarea value. */
+export function urlAtCaretPosition(value: string, caret: number): string | null {
+  if (!value || caret < 0 || caret > value.length) return null;
+  let start = caret;
+  while (start > 0 && !/[\s<>"']/.test(value[start - 1])) start -= 1;
+  let end = caret;
+  while (end < value.length && !/[\s<>"']/.test(value[end])) end += 1;
+  const token = value.slice(start, end).replace(TRAILING_PUNCT, "");
+  if (!token || !isSafeLinkedUrl(token)) return null;
+  if (caret < start || caret > start + token.length) return null;
+  return token;
+}
+
+export type PrLinkResolution = { url: string; label: string } | { error: string };
+
+const PR_NUMBER_PATTERN = /^\s*#?(\d{1,7})\s*$/;
+
+/**
+ * Resolve a Links-field entry. A bare PR number ("21" / "#21") becomes
+ * https://github.com/RichardvZyl/<repo>/pull/<num>, strictly enforcing the
+ * RichardvZyl owner. Anything else passes through as a plain URL.
+ */
+export function resolvePrLink(
+  raw: string,
+  lane: { githubUrl: string | null; repoId: string },
+): PrLinkResolution {
+  const trimmed = raw.trim();
+  const pr = trimmed.match(PR_NUMBER_PATTERN);
+  if (!pr) return { url: trimmed, label: "" };
+  const num = parseInt(pr[1], 10);
+  let repo = lane.repoId.trim();
+  if (lane.githubUrl) {
+    const slug = githubSlug(lane.githubUrl);
+    if (!slug) return { error: "Lane GitHub URL is not a valid owner/repo — cannot resolve PR number." };
+    const [owner, name] = slug.split("/");
+    if (!owner || !name || owner.toLowerCase() !== PR_LINK_OWNER.toLowerCase()) {
+      return { error: `PR numbers only work in ${PR_LINK_OWNER} repos — this lane links ${slug}.` };
+    }
+    repo = name;
+  }
+  if (!repo) return { error: "This lane has no repo to resolve a PR number against." };
+  return {
+    url: `https://github.com/${PR_LINK_OWNER}/${repo}/pull/${num}`,
+    label: `PR #${num}`,
+  };
+}
+
+export interface DependencyCandidate {
+  id: string;
+  title: string;
+  laneName: string;
+}
+
+/** Filter dependency picker candidates by full/partial id or title (case-insensitive). */
+export function searchDependencyCandidates(
+  candidates: DependencyCandidate[],
+  query: string,
+): DependencyCandidate[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return candidates;
+  return candidates.filter(
+    (c) => c.id.toLowerCase().includes(q) || c.title.toLowerCase().includes(q),
+  );
+}
+
 
 export interface Card {
   id: string;
@@ -131,6 +256,28 @@ const tagValues = (ev: SignedEvent, name: string): string[] =>
   ev.tags.filter((t) => t[0] === name && t.length >= 2).map((t) => t[1]);
 
 const HEX64 = /^[0-9a-f]{64}$/;
+
+/** Lane metadata tag carrying a project name fallback: ["project", <name>]. */
+function laneMetadataProject(tags: string[][]): string {
+  const raw = tags.find((t) => t[0] === "project" && t.length >= 2)?.[1];
+  try {
+    return sanitizeProjectName(raw ?? "");
+  } catch {
+    return "";
+  }
+}
+
+/** Derive the lane project: latest authorized overlay wins, else lane metadata. */
+export function deriveLaneProject(
+  events: SignedEvent[],
+  lane: Lane,
+): string | null {
+  const privileged = privilegedPubkeys([lane]);
+  const overlay = events.length ? resolveLaneProject(events, lane.address, privileged) : "";
+  if (overlay) return overlay;
+  const meta = laneMetadataProject(lane.tags ?? []);
+  return meta || null;
+}
 
 /** Every pubkey in every ["maintainers", ...] tag, lowercased, deduped. */
 export const laneMaintainers = (ev: SignedEvent): string[] => [
@@ -431,6 +578,7 @@ export async function fetchBoard(relay: Relay, myPubkey: string): Promise<BoardD
       const priv = privilegedPubkeys([lane]);
       lane.pipelinePins = resolvePipelinePins(overlayUniq, lane.address, priv);
       lane.forkStatus = resolveForkStatus(overlayUniq, lane.address, priv);
+      lane.project = deriveLaneProject(overlayUniq, lane);
     }
 
     const laneByAddress = new Map(lanes.map((l) => [l.address, l]));
@@ -554,9 +702,9 @@ async function fetchAgents(relay: Relay, myPubkey: string, lanes: Lane[]): Promi
     pk = pk.toLowerCase();
     const existing = found.get(pk);
     if (existing) {
-      if (name && existing.name === pk.slice(0, 12)) existing.name = name;
+      if (name && existing.name === unknownPubkeyLabel(pk)) existing.name = name;
     } else {
-      found.set(pk, { pubkey: pk, name: name ?? pk.slice(0, 12), channels: new Set() });
+      found.set(pk, { pubkey: pk, name: name ?? unknownPubkeyLabel(pk), channels: new Set() });
     }
   };
 
@@ -682,6 +830,131 @@ export async function toggleCardDependency(
     : [...current, prerequisiteId];
   await saveCardDependencies(relay, signer, lane, card, next.join(", "));
   return exists ? "removed" : "added";
+}
+
+/* --- Drag-to-connect dependency handles (pure helpers, no DOM) --- */
+
+/** Which vertical edge of a card a drag handle sits on. */
+export type DependencyHandleSide = "left" | "right";
+
+export interface HandleLinkRequest {
+  sourceId: string;
+  sourceSide: DependencyHandleSide;
+  targetId: string;
+  targetSide: DependencyHandleSide;
+}
+
+export interface ResolvedHandleLink {
+  /** Card whose `dependencies` gains an entry. */
+  dependentId: string;
+  /** Card the dependent now waits on. */
+  prerequisiteId: string;
+}
+
+/** True for the two valid handle-side values. */
+export function isDependencyHandleSide(value: unknown): value is DependencyHandleSide {
+  return value === "left" || value === "right";
+}
+
+/**
+ * Resolve a handle drag into a directed dependency edge.
+ * Direction rule: right → left means the target depends on the source;
+ * left → right means the source depends on the target. Same-side and
+ * self connections are rejected.
+ */
+export function resolveHandleDependency(
+  req: HandleLinkRequest,
+): { ok: true; link: ResolvedHandleLink } | { ok: false; error: string } {
+  if (!req.sourceId || !req.targetId) {
+    return { ok: false, error: "Pick two different cards to link." };
+  }
+  if (req.sourceId === req.targetId) {
+    return { ok: false, error: "A card cannot depend on itself." };
+  }
+  if (!isDependencyHandleSide(req.sourceSide) || !isDependencyHandleSide(req.targetSide)) {
+    return { ok: false, error: "Unknown handle side." };
+  }
+  if (req.sourceSide === req.targetSide) {
+    return { ok: false, error: "Drag from one side to the opposite side (right to left, or left to right)." };
+  }
+  if (req.sourceSide === "right" && req.targetSide === "left") {
+    return { ok: true, link: { dependentId: req.targetId, prerequisiteId: req.sourceId } };
+  }
+  return { ok: true, link: { dependentId: req.sourceId, prerequisiteId: req.targetId } };
+}
+
+/** Cursor snap radius (px) for magnetic handle attraction. */
+export const DEP_HANDLE_SNAP_PX = 40;
+
+export interface DependencyHandlePoint {
+  cardId: string;
+  side: DependencyHandleSide;
+  x: number;
+  y: number;
+}
+
+/**
+ * Find the nearest valid snap target for a drag cursor. Only opposite-side
+ * handles on other cards within {@link DEP_HANDLE_SNAP_PX} qualify.
+ */
+export function findSnapHandle(
+  cursor: { x: number; y: number },
+  handles: ReadonlyArray<DependencyHandlePoint>,
+  source: { cardId: string; side: DependencyHandleSide },
+  radiusPx: number = DEP_HANDLE_SNAP_PX,
+): DependencyHandlePoint | null {
+  let best: DependencyHandlePoint | null = null;
+  let bestDist = Infinity;
+  for (const h of handles) {
+    if (h.cardId === source.cardId) continue;
+    if (h.side === source.side) continue;
+    const dist = Math.hypot(h.x - cursor.x, h.y - cursor.y);
+    if (dist <= radiusPx && dist < bestDist) {
+      best = h;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+/** Cubic Bezier path for a dependency string between two points. */
+export function depBezierPath(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
+  const dir = x2 >= x1 ? 1 : -1;
+  return `M ${x1} ${y1} C ${x1 + dir * dx} ${y1}, ${x2 - dir * dx} ${y2}, ${x2} ${y2}`;
+}
+
+export type BoardCardLike = Pick<Card, "id"> & { dependencies?: string[] };
+
+/**
+ * Full-board validation for adding `prerequisiteId` to `dependentId`'s
+ * dependencies. Walks every lane's cards so cross-swimlane cycles are caught.
+ */
+export function canAddDependencyAcrossBoard(
+  dependentId: string,
+  prerequisiteId: string,
+  allCards: ReadonlyArray<BoardCardLike>,
+): { ok: true } | { ok: false; error: string } {
+  if (!dependentId || !prerequisiteId) {
+    return { ok: false, error: "Pick two different cards to link." };
+  }
+  if (dependentId === prerequisiteId) {
+    return { ok: false, error: "A card cannot depend on itself." };
+  }
+  const dependent = allCards.find((c) => c.id === dependentId);
+  if (!dependent) {
+    return { ok: false, error: "The dependent card is not on this board." };
+  }
+  if (!allCards.some((c) => c.id === prerequisiteId)) {
+    return { ok: false, error: "The prerequisite card is not on this board." };
+  }
+  if ((dependent.dependencies ?? []).includes(prerequisiteId)) {
+    return { ok: false, error: "Those cards are already linked." };
+  }
+  if (wouldCreateCycle(dependentId, prerequisiteId, allCards)) {
+    return { ok: false, error: "Cannot link dependency: that link would create a cycle." };
+  }
+  return { ok: true };
 }
 
 export async function setLanePipelinePins(
@@ -1104,6 +1377,37 @@ export async function deleteLane(relay: Relay, signer: Signer, lane: Lane): Prom
     [["a", lane.address], ["k", String(K.KIND_REPO_ANNOUNCEMENT)]],
     "",
   ));
+}
+
+/**
+ * Assign a lane to a project section (or clear it with ""/null).
+ * Preferred path is the managed `lane.setProject` command; otherwise publish
+ * a kind 1985 `buzz-board-project` fallback overlay note. Public-safe: only
+ * the project title + lane address are stored, no PII.
+ */
+export async function setLaneProject(
+  relay: Relay,
+  signer: Signer,
+  lane: Lane,
+  project: string | null,
+  _opts: { demo?: boolean } = {},
+): Promise<string | null> {
+  let clean: string | null = null;
+  if (project !== null && project !== undefined) {
+    const parsed = sanitizeProjectName(project);
+    clean = parsed || null;
+  }
+  if (relay.command) {
+    await relay.command("lane.setProject", { lane: lane.address, project: clean });
+    return clean;
+  }
+  await relay.submit(signer.signEvent(KIND_LABEL, [
+    ["L", PROJECT_NAMESPACE],
+    ["l", "project", PROJECT_NAMESPACE],
+    ["a", lane.address],
+    ["project", clean ?? ""],
+  ], clean ?? ""));
+  return clean;
 }
 
 export async function fetchMyChannels(
