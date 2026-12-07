@@ -15,6 +15,12 @@ export const KIND_REPO_ANNOUNCEMENT = 30617;
 export const KIND_GROUP_METADATA = 39000;
 export const KIND_GROUP_MEMBERS = 39002;
 
+/** NIP-32 overlay kind carrying labels, placement, projects, pins, … */
+export const KIND_OVERLAY = 1985;
+
+/** Lane → Project grouping overlay namespace (kind 1985). */
+export const PROJECT_NAMESPACE = "buzz-board-project";
+
 export const STATUS_KINDS = [
   KIND_STATUS_OPEN,
   KIND_STATUS_RESOLVED,

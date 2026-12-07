@@ -10,6 +10,8 @@ import type { Lane } from "./board.ts";
 export const KIND_LABEL = 1985;
 export const LABEL_NAMESPACE = "buzz-board";
 export const PLACEMENT_NAMESPACE = "buzz-board-placement";
+/** Lane → Project grouping overlay namespace (kind 1985). */
+export const PROJECT_NAMESPACE = "buzz-board-project";
 
 const tagValue = (ev: SignedEvent, name: string): string | undefined =>
   ev.tags.find((t) => t[0] === name && t.length >= 2)?.[1];
@@ -35,6 +37,98 @@ function isPlacementEvent(ev: SignedEvent): boolean {
   return ev.kind === KIND_LABEL &&
     ev.tags.some((t) => t[0] === "L" && t[1] === PLACEMENT_NAMESPACE) &&
     !!tagValue(ev, "l");
+}
+
+function isProjectEvent(ev: SignedEvent): boolean {
+  return ev.kind === KIND_LABEL &&
+    ev.tags.some((t) => t[0] === "L" && t[1] === PROJECT_NAMESPACE);
+}
+
+/**
+ * Trim + clamp a project name. Returns "" for blank/unset and throws for
+ * overlong or control-character input so relays never store junk.
+ * Public-safe: no PII is read or emitted here, only the project title.
+ */
+export function sanitizeProjectName(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  const s = String(raw).trim().replace(/\s+/g, " ");
+  if (!s) return "";
+  // Strip control characters (keep printable unicode).
+  const clean = [...s].filter((ch) => {
+    const code = ch.codePointAt(0) ?? 32;
+    return code >= 32 && code !== 127;
+  }).join("").trim();
+  if (!clean) return "";
+  if (clean.length > 80) throw new Error("Project name must be 80 characters or fewer.");
+  return clean;
+}
+
+/**
+ * Latest authorized project name for a lane, or "" when unset/removed.
+ * Removal is encoded as an empty/whitespace `project` tag or content.
+ */
+export function resolveLaneProject(
+  events: SignedEvent[],
+  laneAddress: string,
+  privileged: Set<string>,
+): string {
+  const allowed = new Set([...privileged].map((p) => p.toLowerCase()));
+  const ordered = events
+    .filter((ev) =>
+      isProjectEvent(ev) &&
+      allowed.has(ev.pubkey.toLowerCase()) &&
+      ev.tags.some((t) => t[0] === "a" && t[1] === laneAddress)
+    )
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1));
+  const last = ordered[ordered.length - 1];
+  if (!last) return "";
+  const tagged = last.tags.find(
+    (t) => t[0] === "project" && t.length >= 2,
+  )?.[1];
+  const raw = tagged !== undefined ? tagged : (last.content ?? "");
+  try {
+    return sanitizeProjectName(raw);
+  } catch {
+    return "";
+  }
+}
+
+export interface LaneProjectGroup<T = { project?: string | null }> {
+  project: string | null;
+  lanes: T[];
+}
+
+/**
+ * Group lanes by project for board sections. Empty project → "Ungrouped".
+ * Sort: named projects alphabetically (case-insensitive), Ungrouped last.
+ */
+export function groupLanesByProject<T extends { project?: string | null }>(
+  lanes: T[],
+): LaneProjectGroup<T>[] {
+  const groups = new Map<string, T[]>();
+  for (const lane of lanes) {
+    const key = (lane.project ?? "").trim();
+    const mapKey = key ? key.toLowerCase() : "";
+    const bucket = groups.get(mapKey);
+    if (bucket) bucket.push(lane);
+    else groups.set(mapKey, [lane]);
+  }
+  const named: { project: string | null; lanes: T[] }[] = [];
+  let ungrouped: { project: string | null; lanes: T[] } | null = null;
+  for (const [, bucket] of groups) {
+    const raw = (bucket[0]?.project ?? "").trim();
+    if (!raw) {
+      ungrouped = { project: null, lanes: bucket };
+    } else {
+      named.push({ project: raw, lanes: bucket });
+    }
+  }
+  named.sort((a, b) =>
+    (a.project ?? "").toLowerCase().localeCompare((b.project ?? "").toLowerCase()) ||
+    (a.project ?? "").localeCompare(b.project ?? "")
+  );
+  if (ungrouped) named.push(ungrouped);
+  return named;
 }
 
 export function mergeLabels(

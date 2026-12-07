@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { COLUMNS, COLUMN_LABELS, type Column } from "./lib/kinds";
 import {
-  addBoardLinkToCanvas, branchUrl, laneBoardUrl, moveCard,
+  addBoardLinkToCanvas, branchUrl, githubSlug, laneBoardUrl, moveCard, resolveHandleDependency,
   PIPELINE_STAGES, PIPELINE_STAGE_LABELS, ROUTING_TIER_LABELS,
-  syncLaneFork, toggleCardDependency,
+  saveCardDependencies, setLaneProject, syncLaneFork, toggleCardDependency, unknownPubkeyLabel,
+  groupLanesByProject,
   type Agent, type BoardData, type Card, type ForkStatus, type Lane,
 } from "./lib/board";
 import { readCollapsedLanes, writeCollapsedLanes } from "./lib/collapsedLanes";
@@ -79,26 +80,12 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
   const [syncingLane, setSyncingLane] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const dragging = useRef<{ cardId: string; lane: string } | null>(null);
-  const laneGridNodes = useRef<Map<string, HTMLDivElement | null>>(new Map());
-  const laneRefCallbacks = useRef(new Map<string, (el: HTMLDivElement | null) => void>());
-  const [, forceLaneGrid] = useState(0);
+  const [boardNode, setBoardNode] = useState<HTMLDivElement | null>(null);
   // Stable callback ref per lane: the same function identity is returned for a
-  // given lane address across renders, and the overlay receives a stable
-  // `container` element — so the ResizeObserver only re-subscribes when the
-  // DOM node itself changes instead of on every render.
-  const getLaneGridRef = (address: string): ((el: HTMLDivElement | null) => void) => {
-    let cb = laneRefCallbacks.current.get(address);
-    if (!cb) {
-      cb = (el: HTMLDivElement | null) => {
-        const prev = laneGridNodes.current.get(address) ?? null;
-        if (prev === el) return;
-        if (el) laneGridNodes.current.set(address, el);
-        else laneGridNodes.current.delete(address);
-        forceLaneGrid((n) => n + 1);
-      };
-      laneRefCallbacks.current.set(address, cb);
-    }
-    return cb;
+  // given lane address across renders. The dependency overlay is mounted once
+  // at the board root so SVG strings span every swimlane.
+  const getLaneGridRef = (_address: string): ((el: HTMLDivElement | null) => void) => {
+    return () => undefined;
   };
 
   useEffect(() => {
@@ -137,7 +124,7 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
 
   const nameOf = (pk: string | null | undefined): string => {
     if (!pk) return "";
-    return data.names.get(pk.toLowerCase()) ?? pk.slice(0, 8);
+    return data.names.get(pk.toLowerCase()) ?? unknownPubkeyLabel(pk);
   };
 
   const q = query.trim().toLowerCase();
@@ -157,6 +144,61 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
     .filter((lane) => showArchive || !lane.hidden)
     .filter(laneMatches);
   const hiddenCount = data.lanes.filter((l) => l.hidden).length;
+
+  // Project section grouping (named sections first, Ungrouped last).
+  const knownProjects = useMemo(() => {
+    const seen = new Set<string>();
+    for (const lane of data.lanes) {
+      const p = (lane.project ?? "").trim();
+      if (p) seen.add(p);
+    }
+    return [...seen].sort((a, b) =>
+      a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b));
+  }, [data.lanes]);
+  const projectGroups = useMemo(
+    () => groupLanesByProject(visibleLanes),
+    [visibleLanes],
+  );
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(new Set());
+  const [projectErrors, setProjectErrors] = useState<Record<string, string>>({});
+  const [projectSaving, setProjectSaving] = useState<string | null>(null);
+
+  /** Save the lane project, then link the repo into that GitHub ProjectsV2 board. */
+  async function handleSaveProject(lane: Lane, project: string | null) {
+    setProjectSaving(lane.address);
+    setProjectErrors((prev) => {
+      if (!prev[lane.address]) return prev;
+      const next = { ...prev };
+      delete next[lane.address];
+      return next;
+    });
+    try {
+      const clean = await setLaneProject(session.relay, session.signer, lane, project, { demo: session.demo });
+      lane.project = clean;
+      const slug = lane.githubUrl ? githubSlug(lane.githubUrl) : lane.repoId;
+      if (clean && slug) {
+        try {
+          const resp = await fetch("/api/projects/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project: clean, repo: slug }),
+          });
+          if (!resp.ok) {
+            const text = (await resp.text()).slice(0, 500);
+            throw new Error(text || `project sync failed (HTTP ${resp.status})`);
+          }
+        } catch (err) {
+          // Keep the local board grouping; surface the sync note (e.g. missing gh scope).
+          setProjectErrors((prev) => ({ ...prev, [lane.address]: String(err) }));
+        }
+      }
+      await refresh();
+    } catch (err) {
+      setProjectErrors((prev) => ({ ...prev, [lane.address]: String(err) }));
+    } finally {
+      setProjectSaving(null);
+    }
+  }
 
   function toggleLane(address: string) {
     setCollapsed((previous) => {
@@ -226,10 +268,6 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       setLinkNotice(`Selected prerequisite "${card.subject}". Click dependent card.`);
       return;
     }
-    if (linkSource.laneAddress !== lane.address) {
-      setLinkNotice("Dependencies must link cards within the same lane.");
-      return;
-    }
     if (linkSource.cardId === card.id) {
       setLinkSource(null);
       setLinkNotice(null);
@@ -247,6 +285,55 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       })
       .catch((err) => setLinkNotice(err instanceof Error ? err.message : String(err)))
       .finally(() => setLinkBusy(false));
+  }
+
+  const allBoardCards = [...data.cards.values()].flat();
+
+  async function handleDragConnect(drag: {
+    sourceId: string;
+    sourceSide: "left" | "right";
+    targetId: string;
+    targetSide: "left" | "right";
+  }) {
+    const resolved = resolveHandleDependency(drag);
+    if (!resolved.ok) {
+      setLinkNotice(resolved.error);
+      return;
+    }
+    const dependent = allBoardCards.find((c) => c.id === resolved.link.dependentId);
+    if (!dependent) {
+      setLinkNotice("The dependent card is not on this board.");
+      return;
+    }
+    const lane = data.lanes.find((l) =>
+      (data.cards.get(l.address) ?? []).some((c) => c.id === dependent.id));
+    if (!lane) {
+      setLinkNotice("The dependent card is not on this board.");
+      return;
+    }
+    const prerequisite = allBoardCards.find((c) => c.id === resolved.link.prerequisiteId);
+    if (!prerequisite) {
+      setLinkNotice("The prerequisite card is not on this board.");
+      return;
+    }
+    if (linkBusy) {
+      setLinkNotice("Saving dependency…");
+      return;
+    }
+    setLinkBusy(true);
+    setLinkNotice("Saving dependency…");
+    try {
+      const next = [...(dependent.dependencies ?? [])];
+      if (!next.includes(prerequisite.id)) next.push(prerequisite.id);
+      await saveCardDependencies(session.relay, session.signer, lane, dependent, next.join(", "));
+      setLinkNotice("Dependency linked.");
+      await refresh();
+    } catch (err) {
+      setLinkNotice(err instanceof Error ? err.message : String(err));
+      await refresh();
+    } finally {
+      setLinkBusy(false);
+    }
   }
 
   return (
@@ -275,7 +362,15 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
           ) : <p className="muted">No closed tickets.</p>}
         </section>
       )}
-      <div hidden={closedView}>
+      <div hidden={closedView} className="board-swimlanes" ref={setBoardNode}>
+        <DependencyOverlay
+          container={boardNode}
+          cards={allBoardCards}
+          allCards={allBoardCards}
+          linkSourceId={linkSource?.cardId ?? null}
+          onConnect={handleDragConnect}
+          onError={(message) => setLinkNotice(message)}
+        />
       {data.lanes.length > 0 && (
         <div className="board-toolbar">
           <div className="search">
@@ -331,7 +426,33 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       {data.lanes.length > 0 && visibleLanes.length === 0 && (
         <p className="muted center">No lanes or cards match “{query}”.</p>
       )}
-      {visibleLanes.map((lane) => (
+      {projectGroups.map((group: { project: string | null; lanes: Lane[] }) => {
+        const key = group.project ?? "";
+        const title = group.project ?? "Ungrouped";
+        const isCollapsed = collapsedProjects.has(key);
+        return (
+          <section key={key || "__ungrouped__"} className="project-group" aria-label={`Project ${title}`}>
+            <div className="project-group-head">
+              <button
+                type="button"
+                className="icon-btn lane-toggle"
+                aria-label={`${isCollapsed ? "Expand" : "Collapse"} project ${title}`}
+                aria-expanded={!isCollapsed}
+                onClick={() => setCollapsedProjects((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(key)) next.delete(key);
+                  else next.add(key);
+                  return next;
+                })}
+              >
+                <ChevronRightIcon />
+              </button>
+              <h2 className="project-group-name">
+                {title}
+                <span className="muted"> · {group.lanes.length} {group.lanes.length === 1 ? "lane" : "lanes"}</span>
+              </h2>
+            </div>
+            {!isCollapsed && group.lanes.map((lane: Lane) => (
         <section key={lane.address} className="lane" id={`lane-${lane.repoId}`}
                  data-collapsed={collapsedLanes.has(lane.address)}>
           <div className="lane-head">
@@ -397,7 +518,7 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                   />
                 )}
                 <div className="pipeline-pin-bar" role="group" aria-label={`Pipeline pins for ${lane.name}`}>
-                  {PIPELINE_STAGES.map((stage) => {
+                  {PIPELINE_STAGES.map((stage: (typeof PIPELINE_STAGES)[number]) => {
                     const pin = lane.pipelinePins?.[stage];
                     return (
                       <button
@@ -417,6 +538,13 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                     );
                   })}
                 </div>
+                <ProjectSelector
+                  lane={lane}
+                  knownProjects={knownProjects}
+                  saving={projectSaving === lane.address}
+                  error={projectErrors[lane.address] ?? null}
+                  onSave={(project) => handleSaveProject(lane, project)}
+                />
               </div>
             </div>
             <button className="ghost sm" onClick={() => newCard(lane)}>
@@ -429,13 +557,6 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
             ref={getLaneGridRef(lane.address)}
             hidden={collapsedLanes.has(lane.address)}
           >
-            {!collapsedLanes.has(lane.address) && (
-              <DependencyOverlay
-                container={laneGridNodes.current.get(lane.address) ?? null}
-                cards={data.cards.get(lane.address) ?? []}
-                linkSourceId={linkSource?.laneAddress === lane.address ? linkSource.cardId : null}
-              />
-            )}
             {[...COLUMNS.filter((col) => col !== "closed"), "blocked" as const].map((col) => {
               const cell = (data.cards.get(lane.address) ?? []).filter((card) => {
                 if (card.column === "closed") return false;
@@ -576,7 +697,10 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
             })}
           </div>
         </section>
-      ))}
+            ))}
+          </section>
+        );
+      })}
       <button className="new-lane" onClick={() => setModal({ kind: "new-lane" })}>
         + New swimlane
       </button>
@@ -586,6 +710,8 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
       {modal.kind === "card" && (
         <CardModal card={modal.card} lane={modal.lane} session={session}
                    agents={agentsForLane(data.agents, modal.lane)} nameOf={nameOf}
+                   boardCards={data.lanes.flatMap((l) =>
+                     (data.cards.get(l.address) ?? []).map((c) => ({ card: c, lane: l })))}
                    onDemoThread={session.demo
                      ? (card) => setModal({ kind: "demo-thread", card })
                      : undefined}
@@ -620,6 +746,97 @@ export function Board({ data, session, refresh, busyRef, optimisticMove }: {
                            close={() => setModal({ kind: "none" })} refresh={refresh} />
       )}
     </main>
+  );
+}
+
+function ProjectSelector({ lane, knownProjects, saving, error, onSave }: {
+  lane: Lane;
+  knownProjects: string[];
+  saving: boolean;
+  error: string | null;
+  onSave: (project: string | null) => void;
+}) {
+  const current = (lane.project ?? "").trim();
+  const options = [...new Set([...knownProjects, ...(current ? [current] : [])])];
+  const [draft, setDraft] = useState(current);
+  const [customizing, setCustomizing] = useState(false);
+  // Keep the draft in sync when the lane project changes elsewhere.
+  const [lastSeen, setLastSeen] = useState(current);
+  if (lastSeen !== current) {
+    setLastSeen(current);
+    setDraft(current);
+    setCustomizing(false);
+  }
+  const dirty = draft.trim() !== current;
+  return (
+    <div className="project-control" title="Group this lane under a Project section">
+      <label className="project-label">
+        Project
+        {!customizing ? (
+          <select
+            aria-label={`Project for ${lane.name}`}
+            value={options.includes(draft) ? draft : (draft ? "__custom__" : "")}
+            disabled={saving}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "__custom__") {
+                setCustomizing(true);
+                return;
+              }
+              setDraft(v);
+              if (v !== current) onSave(v || null);
+            }}
+          >
+            <option value="">Ungrouped</option>
+            {options.map((p) => (
+              <option key={p} value={p}>{p}</option>
+            ))}
+            <option value="__custom__">New project…</option>
+          </select>
+        ) : (
+          <span className="project-custom">
+            <input
+              aria-label={`New project name for ${lane.name}`}
+              placeholder="New project name"
+              value={draft}
+              disabled={saving}
+              maxLength={80}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") onSave(draft.trim() || null);
+                if (e.key === "Escape") {
+                  setDraft(current);
+                  setCustomizing(false);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={saving || !dirty}
+              onClick={() => onSave(draft.trim() || null)}
+            >
+              {saving ? "Saving…" : "Save"}
+            </button>
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={saving}
+              onClick={() => {
+                setDraft(current);
+                setCustomizing(false);
+              }}
+            >
+              Cancel
+            </button>
+          </span>
+        )}
+      </label>
+      {customizing && dirty && !saving && (
+        <span className="muted">Press Enter to save “{draft.trim()}”.</span>
+      )}
+      {error && <span className="error-inline" role="alert">{error}</span>}
+    </div>
   );
 }
 
