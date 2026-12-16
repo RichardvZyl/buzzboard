@@ -3,7 +3,7 @@
 Written 2026-10-24 by Projects Manager (Grok Bot). Run everything in PowerShell on RICH-SERVER.
 
 **Where things are**
-- **Board tool:** `E:\Grok-Bot-Workspace\a2a\buzz-board`. Run all `node tools\...` commands from this folder.
+- **Board tool:** `E:\Development\repositories\RichardvZyl\buzzboard\fully-merged\cli` (canonical `cli/` in `RichardvZyl/buzzboard`; see `CANONICAL.md`). Run all `node tools\...` commands from this folder.
 - **Board page:** https://<tailnet-host>:8401/ (tailnet only).
 - **Relay:** wss://<tailnet-host>:9300. It runs in WSL Docker as the container `buzz-server-relay-1`.
 - **Lane:** "A2A work". Its channel is `470b7646-778b-4967-8fc3-627d6e12798a`, owned by the `engineering-lead` key.
