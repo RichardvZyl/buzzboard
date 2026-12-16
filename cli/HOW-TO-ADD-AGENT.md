@@ -27,7 +27,7 @@ Written 2026-10-24 by Projects Manager (Grok Bot). Run everything in PowerShell 
 
 3. **Back up the member list, then add the bot to the relay:**
 
-       wsl -d Ubuntu -- docker exec buzz-server-relay-1 buzz-admin list-members > "E:\Grok-Bot-Workspace\a2a\buzz-members-backup-$(Get-Date -f yyyyMMdd-HHmmss).txt"
+       wsl -d Ubuntu -- docker exec buzz-server-relay-1 buzz-admin list-members > "E:\Development\repositories\RichardvZyl\buzzboard\fully-merged\cli\buzz-members-backup-$(Get-Date -f yyyyMMdd-HHmmss).txt"
        wsl -d Ubuntu -- docker exec buzz-server-relay-1 buzz-admin add-member --pubkey <pubkey> --role member
 
 4. **Give it a display name:**
@@ -42,7 +42,7 @@ Written 2026-10-24 by Projects Manager (Grok Bot). Run everything in PowerShell 
 
 6. **Write it down:**
    - Add an entry to `roster\board-bots.json`: bot, type, display, pubkey, npub, credential, relayRole, laneRole. Back the file up first, and don't commit it.
-   - Optionally add a line to `E:\Grok-Bot-Workspace\a2a\agent-roster.md`.
+   - Optionally add a line to the A2A agent roster under `E:\Development\repositories\RichardvZyl\grok-bot-workspace\root\a2a\agent-roster.md` (migration pending if that file still only exists under Grok-Bot-Workspace).
 
 7. **Check it works:**
 
