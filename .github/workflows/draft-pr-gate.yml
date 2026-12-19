@@ -4,9 +4,11 @@ name: Draft PR gate
 # "ready for review". This workflow closes that gap as far as GitHub allows: a
 # non-draft PR is converted back to draft until the PII/secret check for its
 # current head commit has completed successfully. Required branch checks remain
-# the merge-time hard gate.
+# the merge-time hard gate. It uses pull_request_target only so fork PR metadata
+# can be converted; it never checks out or executes pull request code.
 on:
-  pull_request:
+  pull_request_target:
+    branches: [main, fully-merged]
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:

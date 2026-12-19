@@ -98,7 +98,11 @@ def line_hits(line, private_rules, contextual):
     if contextual:
         for match in EMAIL_RE.finditer(line):
             email = match.group(0).lower()
-            if not any(email.endswith(domain) or email == domain for domain in SAFE_EMAILS):
+            domain = email.rsplit("@", 1)[1]
+            safe_domains = [safe for safe in SAFE_EMAILS if "@" not in safe]
+            if email not in SAFE_EMAILS and not any(
+                domain == safe or domain.endswith("." + safe) for safe in safe_domains
+            ):
                 hits.append(("email address", False))
                 break
         if PHONE_RE.search(line) and re.search(r"phone|mobile|tel|whatsapp|contact|cell", line, re.I):
