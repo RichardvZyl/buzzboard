@@ -1,0 +1,46 @@
+name: Draft PR gate
+
+# GitHub cannot hard-block the creation of a non-draft PR or the first click of
+# "ready for review". This workflow closes that gap as far as GitHub allows: a
+# non-draft PR is converted back to draft until the PII/secret check for its
+# current head commit has completed successfully. Required branch checks remain
+# the merge-time hard gate.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: write
+
+concurrency:
+  group: draft-pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  enforce:
+    name: Enforce draft until scanned
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    steps:
+      - name: Convert back to draft while scan is absent or unsuccessful
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+        run: |
+          set -euo pipefail
+          conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" \
+            --jq '([.check_runs[] | select(.name == "PII and secret scan")] | sort_by(.started_at) | last? | .conclusion) // empty')"
+          conclusion="$(printf '%s' "$conclusion" | tr '[:lower:]' '[:upper:]')"
+          if [ "$conclusion" = "SUCCESS" ]; then
+            echo "PII and secret scan passed for ${HEAD_SHA}; leaving PR ready."
+            exit 0
+          fi
+
+          gh api graphql \
+            -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
+            -f id="$PR_NODE_ID" \
+            --jq '.data.convertPullRequestToDraft.pullRequest.isDraft'
+          echo "Converted PR back to draft; current scan conclusion: ${conclusion:-none/pending}."
